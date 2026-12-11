@@ -36,7 +36,7 @@ class Settings(BaseSettings):
 
     database_path: str = DEFAULT_DB_PATH
     auto_seed: bool = True
-    cors_origins: str = "http://localhost:5173"
+    cors_origins: str = "http://localhost:5173,http://localhost:5174"
 
     @property
     def cors_origin_list(self) -> list[str]:

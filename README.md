@@ -53,7 +53,7 @@ Add your Groq API key (`GROQ_API_KEY=gsk_...`). Leave blank to run in determinis
 cd backend
 python -m venv .venv
 .venv\Scripts\pip.exe install -r requirements.txt
-.venv\Scripts\uvicorn.exe app.main:app --reload --port 8000
+.venv\Scripts\uvicorn.exe app.main:app --reload --port 8001
 ```
 
 ### 3. Start the Frontend (Terminal 2)
@@ -62,7 +62,7 @@ cd frontend
 npm install
 npm run dev
 ```
-Open `http://localhost:5173`.
+Open `http://localhost:5174` (runs cleanly alongside OpenFDE on `5173`/`8000`).
 
 ---
 

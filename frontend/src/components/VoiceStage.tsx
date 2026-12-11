@@ -124,43 +124,76 @@ export default function VoiceStage({
     [onTurnComplete, playTurnAudio],
   );
 
-  // Connect WebSocket with automatic cleanup
+  const handleTurnResultRef = useRef(handleTurnResult);
+  const onLiveToolEventRef = useRef(onLiveToolEvent);
+  handleTurnResultRef.current = handleTurnResult;
+  onLiveToolEventRef.current = onLiveToolEvent;
+
+  // Connect WebSocket with automatic reconnect & cleanup
   useEffect(() => {
-    const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = `${wsProto}//${window.location.host}/ws/voice`;
-    const ws = new WebSocket(wsUrl);
-    wsRef.current = ws;
+    let closedByCleanup = false;
+    let reconnectTimer: number | null = null;
+    let activeWs: WebSocket | null = null;
 
-    ws.onopen = () => setWsConnected(true);
-    ws.onclose = () => setWsConnected(false);
-    ws.onerror = () => setWsConnected(false);
+    const connect = () => {
+      if (closedByCleanup) return;
+      const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const wsUrl = `${wsProto}//${window.location.host}/ws/voice`;
+      const ws = new WebSocket(wsUrl);
+      activeWs = ws;
+      wsRef.current = ws;
 
-    ws.onmessage = (event) => {
-      try {
-        const msg = JSON.parse(String(event.data)) as Record<string, unknown>;
-        if (msg.type === "stage_update") {
-          setStageLabel(String(msg.label || msg.stage || "Processing..."));
-        } else if (msg.type === "tool_event" && msg.tool) {
-          onLiveToolEvent(msg.tool as ToolExecutionRecord);
-        } else if (msg.type === "turn_complete" && msg.turn) {
-          handleTurnResult(msg.turn as VoiceTurn);
-        } else if (msg.type === "interrupted") {
-          setStageLabel("Interrupted (Barge-In)");
-        } else if (msg.type === "error") {
-          setError(String(msg.detail || "Voice pipeline error."));
-          setBusy(false);
-          setStageLabel("Ready");
+      ws.onopen = () => {
+        setWsConnected(true);
+        setError(null);
+      };
+
+      ws.onclose = () => {
+        setWsConnected(false);
+        if (!closedByCleanup) {
+          reconnectTimer = window.setTimeout(connect, 2500);
         }
-      } catch {
-        // Ignore malformed frame
-      }
+      };
+
+      ws.onerror = () => {
+        setWsConnected(false);
+      };
+
+      ws.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(String(event.data)) as Record<string, unknown>;
+          if (msg.type === "stage_update") {
+            setStageLabel(String(msg.label || msg.stage || "Processing..."));
+          } else if (msg.type === "tool_event" && msg.tool) {
+            onLiveToolEventRef.current(msg.tool as ToolExecutionRecord);
+          } else if (msg.type === "turn_complete" && msg.turn) {
+            handleTurnResultRef.current(msg.turn as VoiceTurn);
+          } else if (msg.type === "interrupted") {
+            setStageLabel("Interrupted (Barge-In)");
+          } else if (msg.type === "error") {
+            setError(String(msg.detail || "Voice pipeline error."));
+            setBusy(false);
+            setStageLabel("Ready");
+          }
+        } catch {
+          // Ignore malformed frame
+        }
+      };
     };
+
+    connect();
 
     return () => {
-      ws.close();
+      closedByCleanup = true;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+      }
+      if (activeWs) {
+        activeWs.close();
+      }
       stopPlayback();
     };
-  }, [handleTurnResult, onLiveToolEvent, stopPlayback]);
+  }, [stopPlayback]);
 
   // Animate bars softly while speaking
   useEffect(() => {
