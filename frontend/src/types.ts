@@ -1,4 +1,24 @@
 export type TtsMode = "auto" | "browser" | "none";
+export type TenantIndustry = "medical" | "agency" | "legal_tax" | "ops_support";
+export type TenantLanguage = "de" | "en" | "bilingual";
+
+export interface TenantInfo {
+  id: string;
+  name: string;
+  industry: TenantIndustry;
+  phone_number: string;
+  language: TenantLanguage;
+  greeting: string;
+  business_hours: string;
+  intake_fields: string[];
+  enabled_tools: string[];
+  slot_templates: string[];
+  custom_instructions: string;
+  demo_prompts: string[];
+  created_at: string;
+  active_appointments: number;
+  open_callbacks: number;
+}
 
 export interface ToolExecutionRecord {
   name: string;
@@ -17,6 +37,7 @@ export interface LatencyWaterfall {
 
 export interface VoiceTurn {
   turn_id: string;
+  tenant_id: string;
   session_id: string;
   input_mode: "audio" | "text";
   transcript: string;
@@ -46,6 +67,7 @@ export interface HealthResponse {
   tts_model: string;
   voices: string[];
   total_turns: number;
+  total_tenants: number;
 }
 
 export interface OrderRecord {
@@ -59,10 +81,26 @@ export interface OrderRecord {
 
 export interface AppointmentRecord {
   id: string;
+  tenant_id: string;
   customer_name: string;
+  phone: string;
   slot: string;
   topic: string;
+  status: "confirmed" | "rescheduled" | "cancelled";
+  details: Record<string, unknown>;
+  notes: string;
+}
+
+export interface CallbackRecord {
+  id: string;
+  tenant_id: string;
+  caller_name: string;
+  phone: string;
+  department: string;
+  urgency: "low" | "normal" | "urgent";
+  summary: string;
   status: string;
+  created_at: string;
 }
 
 export interface SupportTicketRecord {
@@ -74,11 +112,14 @@ export interface SupportTicketRecord {
 }
 
 export interface OpsStateResponse {
-  orders: OrderRecord[];
+  tenant: TenantInfo | null;
   appointments: AppointmentRecord[];
+  callbacks: CallbackRecord[];
+  orders: OrderRecord[];
   support_tickets: SupportTicketRecord[];
   recent_turns: Array<{
     id: string;
+    tenant_id: string;
     transcript: string;
     reply: string;
     stt_ms: number;
@@ -110,6 +151,7 @@ export interface VoiceEvalSummary {
   avg_total_ms: number;
   results: Array<{
     id: string;
+    tenant_id: string;
     query: string;
     passed: boolean;
     expected_tool: string | null;

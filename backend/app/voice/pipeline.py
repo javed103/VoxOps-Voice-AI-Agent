@@ -1,4 +1,4 @@
-"""Real-time Voice AI turn pipeline (STT -> LLM + Tools -> Spoken Synthesis -> TTS)."""
+"""Multi-tenant real-time Voice AI turn pipeline (STT -> LLM + Lifecycle Tools -> TTS)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
 from app.config import Settings
-from app.db.database import Database
+from app.db.database import DEFAULT_TENANT_ID, Database
 from app.models.schemas import (
     ConversationTurn,
     LatencyWaterfall,
@@ -16,19 +16,40 @@ from app.models.schemas import (
     VoiceTurnResponse,
 )
 from app.voice.providers import resolve_voice_provider
-from app.voice.tools import VOICE_TOOLS_SCHEMA, execute_tool
+from app.voice.tools import execute_tool, get_tools_schema
 
 StageEmitter = Callable[[dict[str, Any]], Awaitable[None]]
 
-VOICE_SYSTEM_PROMPT = (
-    "You are VoxOps, a real-time voice operations and customer support assistant.\n"
-    "Voice formatting rules (CRITICAL):\n"
-    "- Speak in concise, natural, friendly sentences (1 to 3 sentences maximum).\n"
-    "- NEVER use markdown formatting, bullet points, asterisks, backticks, or tables because your output is spoken aloud.\n"
-    "- Use tools whenever the caller asks about an order ID, open call slots, booking an appointment, or opening a support ticket.\n"
-    "- Use ONLY these exact tool names: lookup_order, list_available_slots, book_appointment, create_support_ticket. Never alter tool names.\n"
-    "- Never invent order statuses, appointment IDs, or ticket IDs."
-)
+
+def build_tenant_system_prompt(tenant: dict[str, Any]) -> str:
+    """Construct a tenant-specific bilingual system prompt for German/EU phone reception."""
+    enabled_tools: list[str] = tenant.get("enabled_tools") or []
+    intake_fields: list[str] = tenant.get("intake_fields") or []
+    tools_list = ", ".join(enabled_tools)
+    intake_list = ", ".join(intake_fields) if intake_fields else "name, phone, reason"
+    lang = tenant.get("language", "bilingual")
+
+    if lang == "bilingual":
+        lang_rule = "Reply in the EXACT language the caller speaks (German if caller speaks German, English if English)."
+    elif lang == "de":
+        lang_rule = "Always respond in polite German (Sie-Form)."
+    else:
+        lang_rule = "Always respond in clear, friendly English."
+
+    return (
+        f"You are the AI Phone Receptionist for {tenant['name']} (industry={tenant['industry']}, hours={tenant['business_hours']}).\n"
+        f"Tenant ID: {tenant['id']}\n"
+        f"Inbound Phone: {tenant['phone_number']}\n"
+        f"Language Rule: {lang_rule}\n"
+        f"Key Intake Fields to collect/record when relevant: {intake_list}.\n"
+        f"Office-Specific Instructions: {tenant.get('custom_instructions', '')}\n\n"
+        "Voice formatting rules (CRITICAL):\n"
+        "- Speak in concise, natural, polite sentences (1 to 3 sentences maximum).\n"
+        "- NEVER use markdown formatting, bullet points, asterisks, backticks, or tables because your reply is spoken aloud.\n"
+        f"- Use ONLY these exact tool names: {tools_list}. Never invent or alter tool names.\n"
+        "- Strictly use normalized slot format like 'tomorrow 10:30 AM' when calling booking/rescheduling tools.\n"
+        "- Never invent appointment IDs, order statuses, callback IDs, or ticket IDs — rely strictly on tool results."
+    )
 
 
 async def _emit(emitter: StageEmitter | None, event: dict[str, Any]) -> None:
@@ -40,6 +61,7 @@ async def run_voice_turn(
     db: Database,
     settings: Settings,
     session_id: str,
+    tenant_id: str = DEFAULT_TENANT_ID,
     voice: str = "troy",
     tts_mode: Literal["auto", "browser", "none"] = "auto",
     text_input: str | None = None,
@@ -50,8 +72,26 @@ async def run_voice_turn(
     emitter: StageEmitter | None = None,
     force_mock: bool = False,
 ) -> VoiceTurnResponse:
-    """Execute one full voice turn and record latency waterfall metrics."""
+    """Execute one tenant-scoped voice turn and record latency waterfall metrics."""
     overall_started = time.perf_counter()
+
+    tenant = db.get_tenant(tenant_id)
+    if tenant is None:
+        all_tenants = db.list_tenants()
+        tenant = all_tenants[0] if all_tenants else {
+            "id": DEFAULT_TENANT_ID,
+            "name": "VoxOps Reception",
+            "industry": "medical",
+            "phone_number": "+49 241 900100",
+            "language": "bilingual",
+            "business_hours": "Mo–Fr 08:00–18:00",
+            "intake_fields": ["name", "phone", "reason"],
+            "enabled_tools": ["list_available_slots", "book_appointment", "find_appointments", "reschedule_appointment", "cancel_appointment", "leave_callback_message"],
+            "custom_instructions": "",
+        }
+    active_tenant_id = str(tenant["id"])
+    enabled_tools_schema = get_tools_schema(tenant.get("enabled_tools"))
+
     if force_mock:
         from app.voice.providers import MockVoiceProvider
 
@@ -81,13 +121,18 @@ async def run_voice_turn(
     if not transcript:
         transcript = "Hello"
 
-    messages: list[dict[str, Any]] = [{"role": "system", "content": VOICE_SYSTEM_PROMPT}]
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": build_tenant_system_prompt(tenant)}
+    ]
     for turn in (history or [])[-8:]:
         messages.append({"role": turn.role, "content": turn.content})
     messages.append({"role": "user", "content": transcript})
 
-    await _emit(emitter, {"type": "stage_update", "stage": "reasoning", "label": f"Reasoning with {provider.llm_model}..."})
-    first_llm = await provider.chat_with_tools(messages=messages, tools=VOICE_TOOLS_SCHEMA)
+    await _emit(
+        emitter,
+        {"type": "stage_update", "stage": "reasoning", "label": f"Reasoning ({tenant['name']})..."},
+    )
+    first_llm = await provider.chat_with_tools(messages=messages, tools=enabled_tools_schema)
     llm_ms = first_llm.latency_ms
     prompt_tokens = first_llm.prompt_tokens
     completion_tokens = first_llm.completion_tokens
@@ -117,7 +162,7 @@ async def run_voice_turn(
                 emitter,
                 {"type": "stage_update", "stage": "tool_exec", "label": f"Running tool {tc.name}..."},
             )
-            result_dict, single_tool_ms = execute_tool(db, tc.name, tc.arguments)
+            result_dict, single_tool_ms = execute_tool(db, active_tenant_id, tc.name, tc.arguments)
             tool_ms += single_tool_ms
             record = ToolExecutionRecord(
                 name=tc.name,
@@ -166,6 +211,7 @@ async def run_voice_turn(
     total_ms = max(1, int((time.perf_counter() - overall_started) * 1000))
 
     turn_id = db.record_voice_turn(
+        tenant_id=active_tenant_id,
         session_id=session_id,
         input_mode=input_mode,
         transcript=transcript,
@@ -181,6 +227,7 @@ async def run_voice_turn(
 
     return VoiceTurnResponse(
         turn_id=turn_id,
+        tenant_id=active_tenant_id,
         session_id=session_id,
         input_mode=input_mode,
         transcript=transcript,

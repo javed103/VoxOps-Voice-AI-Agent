@@ -1,7 +1,9 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import {
   Bot,
+  Clock,
   Mic,
+  Phone,
   Send,
   Square,
   User,
@@ -12,27 +14,43 @@ import {
   Wrench,
 } from "lucide-react";
 import { sendTextVoiceTurn } from "../api";
-import type { ToolExecutionRecord, TtsMode, VoiceTurn } from "../types";
+import type { TenantInfo, ToolExecutionRecord, TtsMode, VoiceTurn } from "../types";
 
 interface VoiceStageProps {
+  tenant: TenantInfo | null;
   voices: string[];
   onTurnComplete: (turn: VoiceTurn) => void;
   onLiveToolEvent: (tool: ToolExecutionRecord) => void;
 }
 
-const DEMO_PROMPTS = [
-  "Check status and ETA of order ORD-1002",
-  "Book an FDE onboarding call for Alex Rivera tomorrow at 10:00 AM",
-  "Open a P1 support ticket for webhook latency spikes",
-  "What call slots are available tomorrow?",
-];
+function detectGermanSpeech(text: string): boolean {
+  const lower = text.toLowerCase();
+  const hints = [
+    "termin",
+    "morgen",
+    "guten",
+    "storniert",
+    "verschoben",
+    "gebucht",
+    "rückruf",
+    "bitte",
+    "praxis",
+    "freie",
+    "bestätigt",
+    "nicht gefunden",
+  ];
+  return hints.some((h) => lower.includes(h));
+}
 
 export default function VoiceStage({
+  tenant,
   voices,
   onTurnComplete,
   onLiveToolEvent,
 }: VoiceStageProps) {
-  const [sessionId] = useState(() => `sess_${Math.random().toString(36).slice(2, 8)}`);
+  const [sessionId, setSessionId] = useState(
+    () => `sess_${Math.random().toString(36).slice(2, 8)}`,
+  );
   const [voice, setVoice] = useState<string>(voices[0] || "troy");
   const [ttsMode, setTtsMode] = useState<TtsMode>("auto");
 
@@ -66,6 +84,16 @@ export default function VoiceStage({
     setSpeaking(false);
   }, []);
 
+  // Reset conversation transcript cleanly when switching customer tenants
+  useEffect(() => {
+    stopPlayback();
+    setTurns([]);
+    setError(null);
+    setBusy(false);
+    setStageLabel("Ready");
+    setSessionId(`sess_${Math.random().toString(36).slice(2, 8)}`);
+  }, [tenant?.id, stopPlayback]);
+
   const playTurnAudio = useCallback(
     (turn: VoiceTurn) => {
       stopPlayback();
@@ -95,9 +123,10 @@ export default function VoiceStage({
 
       if (turn.tts_engine === "browser_fallback" && "speechSynthesis" in window) {
         const utter = new SpeechSynthesisUtterance(turn.reply);
-        utter.rate = 1.05;
+        utter.lang = detectGermanSpeech(turn.reply) ? "de-DE" : "en-US";
+        utter.rate = 1.03;
         setSpeaking(true);
-        setStageLabel("Speaking (Browser TTS)...");
+        setStageLabel(`Speaking (${utter.lang} Browser TTS)...`);
         utter.onend = () => {
           setSpeaking(false);
           setStageLabel("Ready");
@@ -195,7 +224,6 @@ export default function VoiceStage({
     };
   }, [stopPlayback]);
 
-  // Animate bars softly while speaking
   useEffect(() => {
     if (!speaking) {
       if (!recording) {
@@ -213,13 +241,19 @@ export default function VoiceStage({
     stopPlayback();
     setStageLabel("Interrupted");
     if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: "interrupt", session_id: sessionId }));
+      wsRef.current.send(
+        JSON.stringify({
+          type: "interrupt",
+          tenant_id: tenant?.id || "praxis-dr-weber",
+          session_id: sessionId,
+        }),
+      );
     }
   };
 
   const sendTextTurn = async (text: string) => {
     const clean = text.trim();
-    if (!clean || busy) return;
+    if (!clean || busy || !tenant) return;
     stopPlayback();
     setError(null);
     setBusy(true);
@@ -231,6 +265,7 @@ export default function VoiceStage({
         JSON.stringify({
           type: "text_turn",
           text: clean,
+          tenant_id: tenant.id,
           session_id: sessionId,
           voice,
           tts_mode: ttsMode,
@@ -239,7 +274,6 @@ export default function VoiceStage({
       return;
     }
 
-    // Fallback to REST if WS is not connected
     try {
       const history = turns.flatMap((t) => [
         { role: "user" as const, content: t.transcript },
@@ -247,6 +281,7 @@ export default function VoiceStage({
       ]);
       const turn = await sendTextVoiceTurn({
         message: clean,
+        tenant_id: tenant.id,
         session_id: sessionId,
         voice,
         tts_mode: ttsMode,
@@ -281,7 +316,7 @@ export default function VoiceStage({
   };
 
   const startRecording = async () => {
-    if (busy || recording) return;
+    if (busy || recording || !tenant) return;
     stopPlayback();
     setError(null);
 
@@ -339,6 +374,7 @@ export default function VoiceStage({
                 type: "audio_turn",
                 audio_base64: base64Audio,
                 mime_type: blob.type || "audio/webm",
+                tenant_id: tenant.id,
                 session_id: sessionId,
                 voice,
                 tts_mode: ttsMode,
@@ -370,10 +406,10 @@ export default function VoiceStage({
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       {/* Voice Controls Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 bg-slate-900/50 px-5 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 bg-slate-900/50 px-5 py-2.5">
         <div className="flex flex-wrap items-center gap-3">
           <span
-            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium ${
+            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
               wsConnected
                 ? "border border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
                 : "border border-amber-500/30 bg-amber-500/10 text-amber-300"
@@ -404,14 +440,48 @@ export default function VoiceStage({
             className="rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1 text-xs text-slate-200 focus:border-indigo-500 focus:outline-none"
           >
             <option value="auto">TTS: Auto (Orpheus → Browser)</option>
-            <option value="browser">TTS: Browser Speech</option>
+            <option value="browser">TTS: Browser Speech (DE/EN)</option>
             <option value="none">TTS: Text Only</option>
           </select>
         </div>
       </div>
 
+      {/* Active Tenant Receptionist Profile Card */}
+      {tenant && (
+        <div className="border-b border-slate-800/80 bg-indigo-950/20 px-5 py-2.5 text-[11px]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-white">{tenant.name}</span>
+              <span className="rounded bg-indigo-500/20 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
+                {tenant.industry}
+              </span>
+              <span className="inline-flex items-center gap-1 font-mono text-emerald-300">
+                <Phone className="h-3 w-3" /> {tenant.phone_number}
+              </span>
+              <span className="inline-flex items-center gap-1 text-slate-400">
+                <Clock className="h-3 w-3" /> {tenant.business_hours}
+              </span>
+            </div>
+            <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] uppercase text-slate-300">
+              {tenant.language}
+            </span>
+          </div>
+          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-400">
+            <span>Intake:</span>
+            {tenant.intake_fields.map((f) => (
+              <span
+                key={f}
+                className="rounded border border-slate-800 bg-slate-950/80 px-1.5 py-0.5 text-slate-300"
+              >
+                {f}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
       {ttsNotice && (
-        <div className="flex items-center justify-between gap-2 border-b border-amber-500/20 bg-amber-500/5 px-5 py-2 text-[11px] text-amber-200">
+        <div className="flex items-center justify-between gap-2 border-b border-amber-500/20 bg-amber-500/5 px-5 py-1.5 text-[11px] text-amber-200">
           <span>{ttsNotice}</span>
           <button
             type="button"
@@ -424,27 +494,27 @@ export default function VoiceStage({
       )}
 
       {/* Waveform & Primary Mic Stage */}
-      <div className="border-b border-slate-800/80 bg-slate-900/30 px-6 py-4">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
+      <div className="border-b border-slate-800/80 bg-slate-900/30 px-5 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
             {!recording ? (
               <button
                 type="button"
-                disabled={busy}
+                disabled={busy || !tenant}
                 onClick={() => void startRecording()}
-                className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-medium text-white shadow-lg shadow-indigo-500/20 transition hover:bg-indigo-500 disabled:opacity-50"
+                className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-medium text-white shadow-lg shadow-indigo-500/20 transition hover:bg-indigo-500 disabled:opacity-50"
               >
                 <Mic className="h-4 w-4" />
-                <span>Hold / Start Mic</span>
+                <span>Start Mic</span>
               </button>
             ) : (
               <button
                 type="button"
                 onClick={stopRecording}
-                className="inline-flex items-center gap-2 rounded-xl bg-rose-600 px-4 py-2.5 text-sm font-medium text-white shadow-lg shadow-rose-500/20 transition hover:bg-rose-500"
+                className="inline-flex items-center gap-2 rounded-xl bg-rose-600 px-4 py-2 text-xs font-medium text-white shadow-lg shadow-rose-500/20 transition hover:bg-rose-500"
               >
                 <Square className="h-4 w-4" />
-                <span>Stop & Send Audio</span>
+                <span>Stop & Send</span>
               </button>
             )}
 
@@ -452,15 +522,14 @@ export default function VoiceStage({
               type="button"
               disabled={!speaking}
               onClick={handleInterrupt}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-xs font-medium text-amber-300 transition hover:bg-amber-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-300 transition hover:bg-amber-500/20 disabled:cursor-not-allowed disabled:opacity-40"
             >
               {speaking ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
-              <span>Interrupt / Barge-In</span>
+              <span>Barge-In</span>
             </button>
           </div>
 
-          {/* Live 24-bar Waveform */}
-          <div className="flex h-12 flex-1 min-w-[200px] items-center justify-center gap-1 rounded-xl border border-slate-800/80 bg-slate-950/70 px-4">
+          <div className="flex h-10 flex-1 min-w-[180px] items-center justify-center gap-1 rounded-xl border border-slate-800/80 bg-slate-950/70 px-3">
             {bars.map((height, idx) => (
               <div
                 key={idx}
@@ -479,18 +548,21 @@ export default function VoiceStage({
       </div>
 
       {/* Transcript Feed */}
-      <div className="flex-1 overflow-y-auto px-6 py-4">
+      <div className="flex-1 overflow-y-auto px-5 py-4">
         {turns.length === 0 ? (
-          <div className="mx-auto max-w-2xl pt-4 text-center">
-            <h2 className="text-base font-semibold text-white">
-              Speak or Trigger a Real-Time Voice Turn
+          <div className="mx-auto max-w-2xl pt-3 text-center">
+            <div className="text-xs italic text-indigo-300/90">
+              Greeting: "{tenant?.greeting}"
+            </div>
+            <h2 className="mt-2 text-sm font-semibold text-white">
+              Try a Live Bilingual Receptionist Call
             </h2>
             <p className="mt-1 text-xs text-slate-400">
-              Every turn executes real SQLite tool calls and reports exact STT, LLM, Tool, and TTS
-              latency.
+              Book, reschedule, cancel appointments, or leave a callback message — scoped strictly to{" "}
+              <strong className="text-slate-200">{tenant?.name}</strong>.
             </p>
-            <div className="mt-5 grid gap-2.5 sm:grid-cols-2">
-              {DEMO_PROMPTS.map((prompt) => (
+            <div className="mt-4 grid gap-2.5 sm:grid-cols-2">
+              {(tenant?.demo_prompts ?? []).map((prompt) => (
                 <button
                   key={prompt}
                   type="button"
@@ -509,7 +581,7 @@ export default function VoiceStage({
                 <div className="flex justify-end gap-2.5">
                   <div className="max-w-[82%] rounded-2xl bg-indigo-600 px-3.5 py-2.5 text-xs text-white">
                     <div className="mb-0.5 text-[10px] uppercase tracking-wider text-indigo-200">
-                      {turn.input_mode === "audio" ? "Mic Transcript" : "Voice Input"}
+                      {turn.input_mode === "audio" ? "Caller Audio" : "Caller"}
                     </div>
                     {turn.transcript}
                   </div>
@@ -556,7 +628,7 @@ export default function VoiceStage({
       </div>
 
       {/* Text Turn Input */}
-      <div className="border-t border-slate-800/80 bg-slate-900/40 px-6 py-3">
+      <div className="border-t border-slate-800/80 bg-slate-900/40 px-5 py-3">
         {error && (
           <div className="mb-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-200">
             {error}
@@ -567,13 +639,17 @@ export default function VoiceStage({
             type="text"
             value={textInput}
             onChange={(e) => setTextInput(e.target.value)}
-            placeholder="Or type a simulated voice utterance (e.g., Check order ORD-1003)..."
-            disabled={busy}
+            placeholder={
+              tenant
+                ? `Speak or type in German/English for ${tenant.name}...`
+                : "Select a customer office first..."
+            }
+            disabled={busy || !tenant}
             className="flex-1 rounded-xl border border-slate-800 bg-slate-950 px-4 py-2.5 text-xs text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none disabled:opacity-60"
           />
           <button
             type="submit"
-            disabled={busy || !textInput.trim()}
+            disabled={busy || !textInput.trim() || !tenant}
             className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
           >
             <Send className="h-3.5 w-3.5" />

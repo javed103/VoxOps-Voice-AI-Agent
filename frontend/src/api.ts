@@ -1,4 +1,13 @@
-import type { HealthResponse, OpsStateResponse, TtsMode, VoiceEvalSummary, VoiceTurn } from "./types";
+import type {
+  HealthResponse,
+  OpsStateResponse,
+  TenantIndustry,
+  TenantInfo,
+  TenantLanguage,
+  TtsMode,
+  VoiceEvalSummary,
+  VoiceTurn,
+} from "./types";
 
 async function parseError(response: Response): Promise<string> {
   try {
@@ -16,14 +25,38 @@ export async function fetchHealth(): Promise<HealthResponse> {
   return (await resp.json()) as HealthResponse;
 }
 
-export async function fetchOpsState(): Promise<OpsStateResponse> {
-  const resp = await fetch("/api/ops/state");
+export async function fetchTenants(): Promise<TenantInfo[]> {
+  const resp = await fetch("/api/tenants");
+  if (!resp.ok) throw new Error(await parseError(resp));
+  return (await resp.json()) as TenantInfo[];
+}
+
+export async function createTenant(payload: {
+  name: string;
+  industry: TenantIndustry;
+  phone_number: string;
+  language: TenantLanguage;
+  business_hours: string;
+  custom_instructions?: string;
+}): Promise<TenantInfo> {
+  const resp = await fetch("/api/tenants", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await parseError(resp));
+  return (await resp.json()) as TenantInfo;
+}
+
+export async function fetchOpsState(tenantId: string): Promise<OpsStateResponse> {
+  const resp = await fetch(`/api/ops/state?tenant_id=${encodeURIComponent(tenantId)}`);
   if (!resp.ok) throw new Error(await parseError(resp));
   return (await resp.json()) as OpsStateResponse;
 }
 
 export async function sendTextVoiceTurn(payload: {
   message: string;
+  tenant_id: string;
   session_id: string;
   voice: string;
   tts_mode: TtsMode;

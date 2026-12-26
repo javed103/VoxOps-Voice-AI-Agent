@@ -1,4 +1,4 @@
-"""Provider-agnostic Voice AI adapters (Groq Whisper + Qwen3.8 + Orpheus TTS, plus Mock)."""
+"""Provider-agnostic Voice AI adapters (Groq Whisper + Qwen3.8 + Orpheus TTS, plus bilingual Mock)."""
 
 from __future__ import annotations
 
@@ -16,6 +16,51 @@ from app.config import Settings
 
 THINK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
 ORDER_ID_RE = re.compile(r"\bORD-\d{4}\b", flags=re.IGNORECASE)
+APT_ID_RE = re.compile(r"\bAPT-[A-Z0-9]{4,8}\b", flags=re.IGNORECASE)
+PHONE_RE = re.compile(r"(\+?\d[\d\s\-/]{6,}\d)")
+DOB_RE = re.compile(r"\b(\d{1,2}\.\d{1,2}\.\d{4}|\d{4}-\d{2}-\d{2})\b")
+SLOT_RE = re.compile(
+    r"\b((?:tomorrow|morgen|today|heute|friday|freitag)(?:\s+(?:at|um))?\s+\d{1,2}:\d{2}\s*(?:AM|PM)?)",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_german(text: str) -> bool:
+    lower = text.lower()
+    markers = (
+        "termin",
+        "morgen",
+        "buchen",
+        "stornieren",
+        "absagen",
+        "verschieben",
+        "umbuchen",
+        "rückruf",
+        "guten",
+        "bitte",
+        "meinen",
+        "welche",
+        "freie",
+        "neupatient",
+        "geburtsdatum",
+        "frau ",
+        "herr ",
+    )
+    return any(m in lower for m in markers)
+
+
+def _normalize_slot(raw: str, default: str = "tomorrow 10:30 AM") -> str:
+    if not raw:
+        return default
+    cleaned = (
+        raw.replace("morgen", "tomorrow")
+        .replace("Morgen", "tomorrow")
+        .replace("heute", "today")
+        .replace("Heute", "today")
+        .replace(" at ", " ")
+        .replace(" um ", " ")
+    )
+    return " ".join(cleaned.split())
 
 
 class VoiceProviderError(RuntimeError):
@@ -46,7 +91,7 @@ class LLMVoiceResult:
     completion_tokens: int = 0
     total_tokens: int = 0
     provider: str = "mock"
-    model: str = "mock-voice-v1"
+    model: str = "mock-voice-v2"
 
 
 @dataclass(slots=True)
@@ -165,7 +210,6 @@ class GroqVoiceProvider(BaseVoiceProvider):
                     and tools
                     and "tool call validation failed" in resp.text.lower()
                 ):
-                    # Retry once with fallback fast model & explicit instruction
                     retry_payload = {
                         **payload,
                         "model": "openai/gpt-oss-20b",
@@ -288,11 +332,11 @@ class GroqVoiceProvider(BaseVoiceProvider):
 
 
 class MockVoiceProvider(BaseVoiceProvider):
-    """Deterministic offline Voice AI provider for CI and zero-key testing."""
+    """Deterministic bilingual (DE/EN) offline Voice AI provider for CI and testing."""
 
     def __init__(self) -> None:
         self.provider_name = "mock"
-        self.llm_model = "mock-voice-llm-v1"
+        self.llm_model = "mock-voice-llm-v2"
         self.stt_model = "mock-whisper-v1"
         self.tts_model = "mock-browser-tts"
         self.is_mock = True
@@ -317,7 +361,14 @@ class MockVoiceProvider(BaseVoiceProvider):
     ) -> LLMVoiceResult:
         started = time.perf_counter()
 
-        # Pass 2: if tool results are present in recent messages, synthesize spoken answer
+        user_text = ""
+        for m in reversed(messages):
+            if m.get("role") == "user":
+                user_text = str(m.get("content") or "")
+                break
+        is_de = _is_german(user_text)
+
+        # Pass 2: synthesize spoken answer from tool result
         tool_msgs = [m for m in messages if m.get("role") == "tool"]
         if tool_msgs and messages[-1].get("role") == "tool":
             last_tool = tool_msgs[-1]
@@ -327,93 +378,163 @@ class MockVoiceProvider(BaseVoiceProvider):
             except ValueError:
                 data = {}
 
-            if tool_name == "lookup_order":
+            if tool_name == "list_available_slots":
+                slots = data.get("available_slots") or []
+                if slots:
+                    reply = (
+                        f"Morgen sind folgende Termine frei: {', '.join(slots[:3])}."
+                        if is_de
+                        else f"Available slots for {data.get('date', 'tomorrow')} are {', '.join(slots[:3])}."
+                    )
+                else:
+                    reply = "Leider sind keine freien Termine mehr verfügbar." if is_de else "There are no open slots left."
+
+            elif tool_name == "book_appointment":
+                if data.get("booked"):
+                    reply = (
+                        f"Bestätigt! Termin {data['id']} für {data['customer_name']} am {data['slot']} wurde gebucht."
+                        if is_de
+                        else f"Confirmed! Appointment {data['id']} for {data['customer_name']} at {data['slot']} is booked."
+                    )
+                else:
+                    reply = (
+                        f"Dieser Termin ist leider schon belegt. {data.get('message', '')}"
+                        if is_de
+                        else f"That slot is already booked. {data.get('message', '')}"
+                    )
+
+            elif tool_name == "find_appointments":
+                if data.get("found"):
+                    first = (data.get("appointments") or [{}])[0]
+                    reply = (
+                        f"Ich habe Termin {first.get('id')} für {first.get('customer_name')} am {first.get('slot')} gefunden, Status {first.get('status')}."
+                        if is_de
+                        else f"I found appointment {first.get('id')} for {first.get('customer_name')} at {first.get('slot')}, status {first.get('status')}."
+                    )
+                else:
+                    reply = (
+                        "Für diese Praxis wurde kein passender Termin gefunden."
+                        if is_de
+                        else "No matching appointment was found for this office."
+                    )
+
+            elif tool_name == "reschedule_appointment":
+                if data.get("rescheduled"):
+                    reply = (
+                        f"Erledigt! Termin {data['id']} wurde von {data.get('previous_slot')} auf {data.get('slot')} verschoben."
+                        if is_de
+                        else f"Done! Appointment {data['id']} has been rescheduled from {data.get('previous_slot')} to {data.get('slot')}."
+                    )
+                else:
+                    reply = str(data.get("message") or "Appointment could not be rescheduled.")
+
+            elif tool_name == "cancel_appointment":
+                if data.get("cancelled"):
+                    reply = (
+                        f"Termin {data['id']} wurde storniert und der Slot {data.get('freed_slot')} ist wieder frei."
+                        if is_de
+                        else f"Appointment {data['id']} has been cancelled and {data.get('freed_slot')} is now open again."
+                    )
+                else:
+                    reply = str(data.get("message") or "Appointment could not be cancelled.")
+
+            elif tool_name == "leave_callback_message":
+                reply = (
+                    f"Vielen Dank! Rückruf {data.get('id')} für {data.get('caller_name')} wurde gespeichert."
+                    if is_de
+                    else f"Got it! Callback request {data.get('id')} for {data.get('caller_name')} has been logged for our team."
+                )
+
+            elif tool_name == "lookup_order":
                 if data.get("found"):
                     reply = (
                         f"Order {data['order_id']} for {data['customer_name']} is currently "
-                        f"{str(data['status']).replace('_', ' ')}. It is shipping via {data['carrier']} "
-                        f"with an ETA of {data['eta']}."
+                        f"{str(data['status']).replace('_', ' ')} via {data['carrier']}, ETA {data['eta']}."
                     )
                 else:
-                    reply = f"I could not find order {data.get('order_id', '')} in our system."
-            elif tool_name == "list_available_slots":
-                slots = data.get("available_slots") or []
-                if slots:
-                    reply = f"Open slots for {data.get('date', 'tomorrow')} are {', '.join(slots[:3])}."
-                else:
-                    reply = "There are no remaining slots available for that day."
-            elif tool_name == "book_appointment":
-                reply = (
-                    f"Confirmed! I booked appointment {data.get('id')} for {data.get('customer_name')} "
-                    f"at {data.get('slot')} regarding {data.get('topic')}."
-                )
+                    reply = f"I could not find order {data.get('order_id', '')} for this account."
+
             elif tool_name == "create_support_ticket":
                 reply = (
-                    f"Done. I opened {data.get('priority')} support ticket {data.get('id')} "
-                    f"for {data.get('customer_name')}."
+                    f"Done. I opened {data.get('priority')} support ticket {data.get('id')} for {data.get('customer_name')}."
                 )
             else:
-                reply = "I completed the requested operation."
+                reply = "Operation completed."
 
             latency_ms = max(1, int((time.perf_counter() - started) * 1000))
             return LLMVoiceResult(
                 content=reply,
                 tool_calls=[],
                 latency_ms=latency_ms,
-                prompt_tokens=28,
+                prompt_tokens=32,
                 completion_tokens=len(reply.split()),
-                total_tokens=28 + len(reply.split()),
+                total_tokens=32 + len(reply.split()),
                 provider="mock",
                 model=self.llm_model,
             )
 
-        # Pass 1: inspect latest user utterance for tool intent
-        user_text = ""
-        for m in reversed(messages):
-            if m.get("role") == "user":
-                user_text = str(m.get("content") or "")
-                break
-
+        # Pass 1: route user intent to exact tool
         lower = user_text.lower()
+        apt_match = APT_ID_RE.search(user_text)
+        slot_match = SLOT_RE.search(user_text)
+        phone_match = PHONE_RE.search(user_text)
+        dob_match = DOB_RE.search(user_text)
+        order_match = ORDER_ID_RE.search(user_text)
+
         tool_calls: list[LLMToolCall] = []
 
-        order_match = ORDER_ID_RE.search(user_text)
-        if order_match or "order" in lower:
-            oid = order_match.group(0).upper() if order_match else "ORD-1002"
+        if any(k in lower for k in ("cancel", "absagen", "stornieren")) and apt_match:
             tool_calls.append(
                 LLMToolCall(
-                    id="call_mock_order",
-                    name="lookup_order",
-                    arguments={"order_id": oid},
+                    id="call_mock_cancel",
+                    name="cancel_appointment",
+                    arguments={"appointment_id": apt_match.group(0).upper(), "reason": "Caller requested"},
                 )
             )
-        elif any(k in lower for k in ("book", "schedule")) and any(
-            k in lower for k in ("call", "appointment", "meeting", "onboarding", "slot")
-        ):
-            name_match = re.search(r"\bfor\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)", user_text)
-            customer = name_match.group(1) if name_match else "Alex Rivera"
-            slot_match = re.search(r"((?:tomorrow|today|friday)\s+at\s+\d{1,2}:\d{2}\s*(?:AM|PM))", user_text, re.I)
-            slot = slot_match.group(1).replace(" at ", " ") if slot_match else "tomorrow 10:00 AM"
+        elif any(k in lower for k in ("reschedule", "verschieben", "umbuchen")) and apt_match:
+            target_slot = _normalize_slot(slot_match.group(1) if slot_match else "", "tomorrow 03:30 PM")
             tool_calls.append(
                 LLMToolCall(
-                    id="call_mock_book",
-                    name="book_appointment",
+                    id="call_mock_reschedule",
+                    name="reschedule_appointment",
                     arguments={
-                        "customer_name": customer,
-                        "slot": slot,
-                        "topic": "FDE onboarding call",
+                        "appointment_id": apt_match.group(0).upper(),
+                        "new_slot": target_slot,
+                        "reason": "Caller requested",
                     },
                 )
             )
-        elif any(k in lower for k in ("slot", "available", "availability", "open times")):
+        elif any(k in lower for k in ("find", "check my appointment", "meinen termin", "wann ist mein termin", "termin prüfen")) and apt_match:
             tool_calls.append(
                 LLMToolCall(
-                    id="call_mock_slots",
-                    name="list_available_slots",
-                    arguments={"date": "tomorrow"},
+                    id="call_mock_find",
+                    name="find_appointments",
+                    arguments={"query": apt_match.group(0).upper()},
                 )
             )
-        elif any(k in lower for k in ("ticket", "incident", "escalate", "outage", "p1", "p2")):
+        elif any(k in lower for k in ("callback", "rückruf", "rueckruf", "nachricht hinterlassen", "leave a")):
+            name_m = re.search(r"\b(?:for|für)\s+([A-ZÄÖÜ][a-zäöüß]+(?:\s+[A-ZÄÖÜ][a-zäöüß]+)?)", user_text)
+            caller = name_m.group(1) if name_m else "Caller"
+            urgency = "urgent" if any(u in lower for u in ("urgent", "dringend", "asap")) else "normal"
+            tool_calls.append(
+                LLMToolCall(
+                    id="call_mock_callback",
+                    name="leave_callback_message",
+                    arguments={
+                        "caller_name": caller,
+                        "phone": phone_match.group(1).strip() if phone_match else "+49 170 000000",
+                        "summary": user_text.strip()[:140],
+                        "department": "reception",
+                        "urgency": urgency,
+                    },
+                )
+            )
+        elif order_match or ("order" in lower and "bestell" not in lower):
+            oid = order_match.group(0).upper() if order_match else "ORD-1002"
+            tool_calls.append(
+                LLMToolCall(id="call_mock_order", name="lookup_order", arguments={"order_id": oid})
+            )
+        elif any(k in lower for k in ("ticket", "incident", "outage", "p1", "p2")):
             priority = "P1" if "p1" in lower else ("P3" if "p3" in lower else "P2")
             tool_calls.append(
                 LLMToolCall(
@@ -426,6 +547,33 @@ class MockVoiceProvider(BaseVoiceProvider):
                     },
                 )
             )
+        elif any(k in lower for k in ("book", "schedule", "buchen", "vereinbaren")):
+            name_m = re.search(r"\b(?:for|für)\s+([A-ZÄÖÜ][a-zäöüß]+(?:\s+[A-ZÄÖÜ][a-zäöüß]+)?)", user_text)
+            customer = name_m.group(1) if name_m else "Max Mustermann"
+            slot = _normalize_slot(slot_match.group(1) if slot_match else "", "tomorrow 10:30 AM")
+            ins = "PKV" if "pkv" in lower else ("GKV" if "gkv" in lower else "")
+            pstatus = "Neupatient" if "neupatient" in lower else ("Bestandspatient" if "bestandspatient" in lower else "")
+            comp = "GmbH" if "gmbh" in lower else ("Privatperson" if "privatperson" in lower else "")
+            tool_calls.append(
+                LLMToolCall(
+                    id="call_mock_book",
+                    name="book_appointment",
+                    arguments={
+                        "customer_name": customer,
+                        "slot": slot,
+                        "topic": "Consultation / Termin",
+                        "phone": phone_match.group(1).strip() if phone_match else "",
+                        "insurance_type": ins,
+                        "date_of_birth": dob_match.group(1) if dob_match else "",
+                        "patient_status": pstatus,
+                        "company_or_role": comp,
+                    },
+                )
+            )
+        elif any(k in lower for k in ("slot", "available", "frei", "freie termine")):
+            tool_calls.append(
+                LLMToolCall(id="call_mock_slots", name="list_available_slots", arguments={"date": "tomorrow"})
+            )
 
         latency_ms = max(1, int((time.perf_counter() - started) * 1000))
         if tool_calls:
@@ -433,25 +581,25 @@ class MockVoiceProvider(BaseVoiceProvider):
                 content="",
                 tool_calls=tool_calls,
                 latency_ms=latency_ms,
-                prompt_tokens=30,
-                completion_tokens=10,
-                total_tokens=40,
+                prompt_tokens=36,
+                completion_tokens=14,
+                total_tokens=50,
                 provider="mock",
                 model=self.llm_model,
             )
 
         reply = (
-            "Hello! I am VoxOps, your real-time voice operations assistant. "
-            "Ask me to check an order like ORD-1002, list open call slots, book an onboarding call, "
-            "or open a support ticket."
+            "Guten Tag! Ich bin VoxOps. Sie können einen Termin buchen, verschieben, stornieren oder einen Rückruf hinterlassen."
+            if is_de
+            else "Hello! I am VoxOps. Ask me to check open slots, book, reschedule, or cancel an appointment, leave a callback message, check an order, or open a support ticket."
         )
         return LLMVoiceResult(
             content=reply,
             tool_calls=[],
             latency_ms=latency_ms,
-            prompt_tokens=20,
+            prompt_tokens=22,
             completion_tokens=len(reply.split()),
-            total_tokens=20 + len(reply.split()),
+            total_tokens=22 + len(reply.split()),
             provider="mock",
             model=self.llm_model,
         )

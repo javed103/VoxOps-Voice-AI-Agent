@@ -1,8 +1,11 @@
-"""Request and response schemas for VoxOps voice turns, ops state, and evals."""
+"""Request and response schemas for VoxOps multi-tenant AI receptionist & ops agent."""
 
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
+
+TenantIndustry = Literal["medical", "agency", "legal_tax", "ops_support"]
+TenantLanguage = Literal["de", "en", "bilingual"]
 
 
 class ConversationTurn(BaseModel):
@@ -12,10 +15,44 @@ class ConversationTurn(BaseModel):
     content: str = Field(..., min_length=1, max_length=8000)
 
 
+class TenantOut(BaseModel):
+    """Customer tenant configuration and summary counts."""
+
+    id: str
+    name: str
+    industry: TenantIndustry
+    phone_number: str
+    language: TenantLanguage
+    greeting: str
+    business_hours: str
+    intake_fields: list[str]
+    enabled_tools: list[str]
+    slot_templates: list[str]
+    custom_instructions: str
+    demo_prompts: list[str]
+    created_at: str
+    active_appointments: int = 0
+    open_callbacks: int = 0
+
+
+class TenantCreateRequest(BaseModel):
+    """Payload for POST /api/tenants to onboard a new customer business."""
+
+    name: str = Field(..., min_length=2, max_length=120)
+    industry: TenantIndustry = "medical"
+    phone_number: str = Field(default="+49 241 900999", min_length=4, max_length=40)
+    language: TenantLanguage = "bilingual"
+    greeting: str = Field(default="", max_length=300)
+    business_hours: str = Field(default="Mo–Fr 08:00–18:00", max_length=80)
+    intake_fields: list[str] = Field(default_factory=list)
+    custom_instructions: str = Field(default="", max_length=1000)
+
+
 class VoiceTurnRequest(BaseModel):
     """JSON payload for POST /api/voice/turn."""
 
     message: str = Field(..., min_length=1, max_length=2000)
+    tenant_id: str = Field(default="praxis-dr-weber", max_length=80)
     session_id: str = Field(default="default-session", max_length=80)
     voice: str = Field(default="troy", max_length=40)
     tts_mode: Literal["auto", "browser", "none"] = "auto"
@@ -45,6 +82,7 @@ class VoiceTurnResponse(BaseModel):
     """Complete voice turn result returned over REST or WebSocket."""
 
     turn_id: str
+    tenant_id: str
     session_id: str
     input_mode: Literal["audio", "text"]
     transcript: str
@@ -76,12 +114,14 @@ class HealthResponse(BaseModel):
     tts_model: str
     voices: list[str]
     total_turns: int = 0
+    total_tenants: int = 0
 
 
 class VoiceEvalCaseResult(BaseModel):
     """Per-case voice benchmark diagnostic."""
 
     id: str
+    tenant_id: str
     query: str
     passed: bool
     expected_tool: str | None = None

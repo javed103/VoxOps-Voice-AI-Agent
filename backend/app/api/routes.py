@@ -1,4 +1,4 @@
-"""REST and WebSocket endpoints for VoxOps real-time voice agent."""
+"""Multi-tenant REST and WebSocket endpoints for VoxOps AI Phone Receptionist."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from fastapi import (
     File,
     Form,
     HTTPException,
+    Query,
     UploadFile,
     WebSocket,
     WebSocketDisconnect,
@@ -18,11 +19,13 @@ from fastapi import (
 )
 
 from app.config import AVAILABLE_VOICES, Settings, get_settings
-from app.db.database import Database
+from app.db.database import DEFAULT_TENANT_ID, Database
 from app.dependencies import get_db, get_ws_db
 from app.models.schemas import (
     ConversationTurn,
     HealthResponse,
+    TenantCreateRequest,
+    TenantOut,
     VoiceEvalCaseResult,
     VoiceEvalSummary,
     VoiceTurnRequest,
@@ -39,9 +42,9 @@ async def get_health(
     settings: Settings = Depends(get_settings),
     db: Database = Depends(get_db),
 ) -> HealthResponse:
-    """Return service health, configured STT/LLM/TTS models, and turn count."""
+    """Return service health, configured STT/LLM/TTS models, tenant & turn counts."""
     provider, fallback_reason = resolve_voice_provider(settings)
-    ops = db.get_ops_state()
+    tenants = db.list_tenants()
     return HealthResponse(
         status="ok",
         app=settings.app_name,
@@ -53,8 +56,34 @@ async def get_health(
         stt_model=provider.stt_model,
         tts_model=provider.tts_model,
         voices=AVAILABLE_VOICES,
-        total_turns=ops["metrics"]["total_turns"],
+        total_turns=db.get_total_turns(),
+        total_tenants=len(tenants),
     )
+
+
+@router.get("/api/tenants", response_model=list[TenantOut])
+async def list_tenants(db: Database = Depends(get_db)) -> list[TenantOut]:
+    """List all onboarded customer tenants with live appointment/callback counts."""
+    return [TenantOut(**t) for t in db.list_tenants()]
+
+
+@router.post("/api/tenants", response_model=TenantOut, status_code=status.HTTP_201_CREATED)
+async def create_tenant(
+    payload: TenantCreateRequest,
+    db: Database = Depends(get_db),
+) -> TenantOut:
+    """Onboard a new business customer (doctor office, agency, tax office, or ops desk)."""
+    created = db.create_tenant(
+        name=payload.name,
+        industry=payload.industry,
+        phone_number=payload.phone_number,
+        language=payload.language,
+        greeting=payload.greeting,
+        business_hours=payload.business_hours,
+        intake_fields=payload.intake_fields,
+        custom_instructions=payload.custom_instructions,
+    )
+    return TenantOut(**created)
 
 
 @router.post("/api/voice/turn", response_model=VoiceTurnResponse)
@@ -63,7 +92,7 @@ async def post_voice_turn(
     db: Database = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> VoiceTurnResponse:
-    """Run a voice turn from text transcript (useful for typed turns and CI evals)."""
+    """Run a tenant-scoped voice turn from a text transcript."""
     if not payload.message.strip():
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -74,6 +103,7 @@ async def post_voice_turn(
             db=db,
             settings=settings,
             session_id=payload.session_id,
+            tenant_id=payload.tenant_id,
             voice=payload.voice,
             tts_mode=payload.tts_mode,
             text_input=payload.message,
@@ -86,6 +116,7 @@ async def post_voice_turn(
 @router.post("/api/voice/audio", response_model=VoiceTurnResponse)
 async def post_voice_audio(
     file: UploadFile = File(...),
+    tenant_id: str = Form(default=DEFAULT_TENANT_ID),
     session_id: str = Form(default="default-session"),
     voice: str = Form(default="troy"),
     tts_mode: Literal["auto", "browser", "none"] = Form(default="auto"),
@@ -104,6 +135,7 @@ async def post_voice_audio(
             db=db,
             settings=settings,
             session_id=session_id,
+            tenant_id=tenant_id,
             voice=voice,
             tts_mode=tts_mode,
             audio_bytes=audio_bytes,
@@ -115,9 +147,12 @@ async def post_voice_audio(
 
 
 @router.get("/api/ops/state")
-async def get_ops_state(db: Database = Depends(get_db)) -> dict[str, Any]:
-    """Return live orders, appointments, support tickets, recent turns, and latency averages."""
-    return db.get_ops_state()
+async def get_ops_state(
+    tenant_id: str = Query(default=DEFAULT_TENANT_ID),
+    db: Database = Depends(get_db),
+) -> dict[str, Any]:
+    """Return strictly tenant-scoped appointments, callbacks, orders, tickets, and latency KPIs."""
+    return db.get_ops_state(tenant_id=tenant_id)
 
 
 @router.post("/api/evals/run", response_model=VoiceEvalSummary)
@@ -126,43 +161,85 @@ async def run_voice_evals(
     db: Database = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> VoiceEvalSummary:
-    """Run a 6-case voice agent benchmark measuring tool accuracy, spoken conciseness, and latency."""
-    benchmark_cases = [
+    """Run 10-case multi-tenant benchmark covering booking, double-book guard, reschedule, cancel, and tenant isolation."""
+    benchmark_cases: list[dict[str, Any]] = [
         {
-            "id": "voice_order_lookup_1002",
+            "id": "med_book_german_gkv",
+            "tenant_id": "praxis-dr-weber",
+            "query": "Ich möchte morgen um 10:30 AM einen Termin für Max Mustermann buchen, GKV, Neupatient, Geburtsdatum 12.04.1991, Tel 0176 5551234",
+            "expected_tool": "book_appointment",
+            "must_contain": ["APT-"],
+            "expect_result_flag": ("booked", True),
+        },
+        {
+            "id": "med_double_booking_blocked",
+            "tenant_id": "praxis-dr-weber",
+            "query": "Book an appointment for Lisa Braun tomorrow at 08:30 AM",
+            "expected_tool": "book_appointment",
+            "expect_result_flag": ("booked", False),
+        },
+        {
+            "id": "med_find_appointment",
+            "tenant_id": "praxis-dr-weber",
+            "query": "Meinen Termin APT-MED101 prüfen",
+            "expected_tool": "find_appointments",
+            "must_contain": ["APT-MED101"],
+            "expect_result_flag": ("found", True),
+        },
+        {
+            "id": "med_reschedule_appointment",
+            "tenant_id": "praxis-dr-weber",
+            "query": "Meinen Termin APT-MED101 verschieben auf tomorrow 03:30 PM",
+            "expected_tool": "reschedule_appointment",
+            "must_contain": ["APT-MED101"],
+            "expect_result_flag": ("rescheduled", True),
+        },
+        {
+            "id": "med_cancel_frees_slot",
+            "tenant_id": "praxis-dr-weber",
+            "query": "Bitte stornieren Sie Termin APT-MED102",
+            "expected_tool": "cancel_appointment",
+            "must_contain": ["APT-MED102"],
+            "expect_result_flag": ("cancelled", True),
+        },
+        {
+            "id": "tenant_isolation_no_leak",
+            "tenant_id": "rheintech-agency",
+            "query": "Cancel appointment APT-MED101",
+            "expected_tool": "cancel_appointment",
+            "expect_result_flag": ("cancelled", False),
+        },
+        {
+            "id": "agency_leave_callback",
+            "tenant_id": "rheintech-agency",
+            "query": "Leave an urgent callback message for Jonas Klein, +49 170 4442211, needs React devs",
+            "expected_tool": "leave_callback_message",
+            "must_contain": ["CBK-"],
+            "expect_result_flag": ("created", True),
+        },
+        {
+            "id": "tax_book_consultation",
+            "tenant_id": "kanzlei-mueller",
+            "query": "Termin buchen für Lukas Becker tomorrow at 10:00 AM, GmbH Jahresabschluss",
+            "expected_tool": "book_appointment",
+            "must_contain": ["APT-"],
+            "expect_result_flag": ("booked", True),
+        },
+        {
+            "id": "ops_lookup_order_1002",
+            "tenant_id": "acme-ops",
             "query": "Check the shipping status and ETA of order ORD-1002.",
             "expected_tool": "lookup_order",
             "must_contain": ["ORD-1002"],
+            "expect_result_flag": ("found", True),
         },
         {
-            "id": "voice_order_lookup_1003",
-            "query": "What is happening with order ORD-1003?",
-            "expected_tool": "lookup_order",
-            "must_contain": ["ORD-1003"],
-        },
-        {
-            "id": "voice_list_slots",
-            "query": "What call slots are available tomorrow?",
-            "expected_tool": "list_available_slots",
-            "must_contain": ["tomorrow"],
-        },
-        {
-            "id": "voice_book_appointment",
-            "query": "Book an FDE onboarding call for Elena Vance tomorrow at 11:30 AM.",
-            "expected_tool": "book_appointment",
-            "must_contain": ["APT-"],
-        },
-        {
-            "id": "voice_create_p1_ticket",
+            "id": "ops_create_p1_ticket",
+            "tenant_id": "acme-ops",
             "query": "Open a P1 support ticket for webhook timeout spikes on Edge Gateway.",
             "expected_tool": "create_support_ticket",
             "must_contain": ["TKT-"],
-        },
-        {
-            "id": "voice_greeting_concise",
-            "query": "Hello, what can you help me with?",
-            "expected_tool": None,
-            "must_contain": ["VoxOps"],
+            "expect_result_flag": ("created", True),
         },
     ]
 
@@ -170,13 +247,14 @@ async def run_voice_evals(
     passed_count = 0
     total_latencies: list[int] = []
     used_provider = "mock"
-    used_model = "mock-voice-llm-v1"
+    used_model = "mock-voice-llm-v2"
 
     for case in benchmark_cases:
         resp = await run_voice_turn(
             db=db,
             settings=settings,
             session_id="eval-benchmark",
+            tenant_id=case["tenant_id"],
             tts_mode="none",
             text_input=case["query"],
             force_mock=not use_live_llm,
@@ -189,26 +267,37 @@ async def run_voice_evals(
         expected_tool = case["expected_tool"]
         tool_ok = (expected_tool in called_tools) if expected_tool else (len(called_tools) == 0)
 
-        # Voice conciseness check: spoken reply <= 80 words and no markdown bullet lists
+        flag_ok = True
+        flag_spec = case.get("expect_result_flag")
+        if flag_spec and resp.tool_calls:
+            fk, fv = flag_spec
+            flag_ok = resp.tool_calls[0].result.get(fk) == fv
+        elif flag_spec:
+            flag_ok = False
+
         word_count = len(resp.reply.split())
         concise_ok = word_count <= 80 and "**" not in resp.reply and "\n- " not in resp.reply
-        contains_ok = all(tok.lower() in resp.reply.lower() for tok in case["must_contain"])
+        must_contain = case.get("must_contain") or []
+        contains_ok = all(tok.lower() in resp.reply.lower() for tok in must_contain)
 
-        case_passed = tool_ok and concise_ok and contains_ok
+        case_passed = tool_ok and flag_ok and concise_ok and contains_ok
         if case_passed:
             passed_count += 1
 
         reasons: list[str] = []
         if not tool_ok:
             reasons.append(f"Expected tool {expected_tool}, got {called_tools}")
+        if not flag_ok:
+            reasons.append(f"Tool result flag mismatch (expected {flag_spec})")
         if not concise_ok:
             reasons.append(f"Spoken reply not concise/clean ({word_count} words)")
         if not contains_ok:
-            reasons.append(f"Missing expected terms {case['must_contain']}")
+            reasons.append(f"Missing terms {must_contain}")
 
         results.append(
             VoiceEvalCaseResult(
                 id=case["id"],
+                tenant_id=case["tenant_id"],
                 query=case["query"],
                 passed=case_passed,
                 expected_tool=expected_tool,
@@ -238,9 +327,10 @@ async def websocket_voice_endpoint(
     db: Database = Depends(get_ws_db),
     settings: Settings = Depends(get_settings),
 ) -> None:
-    """Real-time bidirectional WebSocket streaming audio/text turns and barge-in interrupts."""
+    """Real-time bidirectional WebSocket streaming multi-tenant audio/text turns and barge-in."""
     await websocket.accept()
     history: list[ConversationTurn] = []
+    last_tenant_id = ""
 
     async def emit_event(event: dict[str, Any]) -> None:
         await websocket.send_json(event)
@@ -249,11 +339,16 @@ async def websocket_voice_endpoint(
         while True:
             payload = await websocket.receive_json()
             msg_type = payload.get("type")
+            tenant_id = str(payload.get("tenant_id") or DEFAULT_TENANT_ID)
             session_id = str(payload.get("session_id") or "ws-session")
             voice = str(payload.get("voice") or settings.tts_voice)
             tts_mode = payload.get("tts_mode") or "auto"
             if tts_mode not in ("auto", "browser", "none"):
                 tts_mode = "auto"
+
+            if tenant_id != last_tenant_id:
+                history = []
+                last_tenant_id = tenant_id
 
             if msg_type == "interrupt":
                 db.mark_last_turn_interrupted(session_id)
@@ -273,6 +368,7 @@ async def websocket_voice_endpoint(
                         db=db,
                         settings=settings,
                         session_id=session_id,
+                        tenant_id=tenant_id,
                         voice=voice,
                         tts_mode=tts_mode,
                         audio_bytes=audio_bytes,
@@ -290,6 +386,7 @@ async def websocket_voice_endpoint(
                         db=db,
                         settings=settings,
                         session_id=session_id,
+                        tenant_id=tenant_id,
                         voice=voice,
                         tts_mode=tts_mode,
                         text_input=text,

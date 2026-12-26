@@ -1,40 +1,26 @@
-# VoxOps Architecture & Latency Engineering
+# VoxOps Architecture — Multi-Tenant AI Phone Receptionist (Germany / EU)
 
-## Real-Time WebSocket Voice Pipeline
+## Selling One Platform to 10+ Different Customers (Multi-Tenant SaaS)
+
+Every customer (doctor's practice, agency, tax office, or support desk) receives a dedicated inbound German phone number (`+49 241 ...`) via **Sipgate** or **Twilio Germany**. When a call arrives, the telephony webhook looks up the called DID number and resolves `tenant_id` — loading that customer's greeting, business hours, intake fields, emergency rules, calendar slots, and tools with **strict database isolation**.
 
 ```mermaid
-sequenceDiagram
-    participant Mic as Browser Mic / AudioContext
-    participant UI as React Voice Stage
-    participant WS as FastAPI /ws/voice
-    participant STT as Whisper Large V3 Turbo
-    participant LLM as Qwen3.8-27B + Tools
-    participant DB as SQLite Ops DB
-    participant TTS as Orpheus TTS / Browser Fallback
-
-    Mic->>UI: MediaRecorder audio chunk + live AnalyserNode waveform
-    UI->>WS: audio_turn (base64 audio)
-    WS-->>UI: stage_update (stt_start)
-    WS->>STT: POST /audio/transcriptions
-    STT-->>WS: transcript + stt_ms
-    WS-->>UI: stage_update (stt_done)
-    WS-->>UI: stage_update (llm_start)
-    WS->>LLM: chat/completions + tool schemas
-    LLM-->>WS: tool_calls (lookup_order / book_appointment / create_ticket)
-    WS->>DB: Execute SQLite operation
-    DB-->>WS: JSON result + tool_ms
-    WS-->>UI: tool_event
-    WS->>LLM: Synthesize concise spoken answer
-    LLM-->>WS: Spoken reply + llm_ms
-    WS-->>UI: stage_update (tts_start)
-    WS->>TTS: POST /audio/speech (auto fallback to browser TTS if 400)
-    TTS-->>WS: WAV audio_base64 + tts_ms
-    WS-->>UI: turn_complete + latency waterfall
-    UI->>Mic: Play audio (Barge-in interrupt cancels playback immediately)
+flowchart LR
+    C1["Caller → +49 241 900100<br/>(Doctor Office)"] --> TEL["Telephony Layer<br/>(Twilio / Sipgate / WebRTC)"]
+    C2["Caller → +49 241 900200<br/>(Agency)"] --> TEL
+    C3["Caller → +49 241 900300<br/>(Tax Office)"] --> TEL
+    TEL -->|"Resolve DID → tenant_id"| WS["FastAPI /ws/voice Pipeline"]
+    WS --> PROMPT["Per-Tenant Bilingual Prompt<br/>(DE/EN • Intake Fields • 112 Triage)"]
+    PROMPT --> TOOLS["Tenant-Scoped Tools<br/>(Book • Find • Reschedule • Cancel • Callback)"]
+    TOOLS --> DB["SQLite / Postgres<br/>(WHERE tenant_id = ?)"]
 ```
 
-## Key Voice Engineering Patterns
-1. **Latency Waterfall Instrumentation:** Every turn separates `stt_ms`, `llm_ms`, `tool_ms`, `tts_ms`, and `total_ms` so bottlenecks are immediately visible.
-2. **Spoken-Word Prompt Shaping:** The second LLM turn enforces natural, concise spoken English with zero markdown bullets or asterisks so TTS sounds conversational.
-3. **Resilient Dual-Mode TTS:** Tries Groq `canopylabs/orpheus-v1-english` first and seamlessly falls back to browser Web Speech Synthesis (`window.speechSynthesis`) if Orpheus terms have not yet been accepted on the Groq org.
-4. **Barge-In Interruption:** Pressing **Interrupt / Barge-In** immediately halts `HTMLAudioElement` playback, calls `window.speechSynthesis.cancel()`, and sends `{"type": "interrupt"}` over WebSocket.
+## Production Connector & DSGVO / GDPR Checklist
+1. **Calendar Connectors:** Swap SQLite slot storage behind `Database` with **Google Calendar**, **Outlook / Microsoft Graph**, **Cal.com**, or **Doctolib / Terminland** (via API/partner bridge) per tenant.
+2. **Phone Integration:** Connect Twilio Media Streams or Sipgate WebRTC directly into `/ws/voice` so real PSTN calls execute the exact same pipeline as the browser microphone UI.
+3. **DSGVO / GDPR Readiness (Germany):**
+   - Announce AI assistant & consent before recording.
+   - Host backend/DB in EU (`Frankfurt eu-central-1` / Hetzner DE).
+   - Enforce strict `tenant_id` isolation (verified continuously by our 10-case CI benchmark).
+   - Set data-retention policies to auto-purge transcripts after confirmation (especially for medical practices).
+   - Include a hard emergency guardrail (`112` / `116 117`) for medical tenants.

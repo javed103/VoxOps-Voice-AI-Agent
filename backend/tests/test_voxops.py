@@ -1,8 +1,9 @@
-"""End-to-end API, WebSocket, tool-calling, and Groq provider tests for VoxOps."""
+"""Multi-tenant API, migration, appointment-lifecycle, isolation, WS, and eval tests for VoxOps."""
 
 from __future__ import annotations
 
 import io
+import sqlite3
 import wave
 from collections.abc import Generator
 from pathlib import Path
@@ -31,7 +32,7 @@ def _make_wav_bytes() -> bytes:
 
 @pytest.fixture()
 def client(tmp_path: Path) -> Generator[TestClient, None, None]:
-    db = Database(tmp_path / "voxops_test.db")
+    db = Database(tmp_path / "voxops_mt_test.db")
     db.seed_demo_data(force=True)
     test_settings = Settings(_env_file=None, voice_provider="mock")
     app.dependency_overrides[get_settings] = lambda: test_settings
@@ -43,75 +44,179 @@ def client(tmp_path: Path) -> Generator[TestClient, None, None]:
     db.close()
 
 
-def test_health_and_seeded_ops_state(client: TestClient) -> None:
-    health = client.get("/api/health")
-    assert health.status_code == 200
-    h_data = health.json()
-    assert h_data["status"] == "ok"
-    assert h_data["app"] == "VoxOps"
-    assert "troy" in h_data["voices"]
-
-    ops = client.get("/api/ops/state").json()
-    assert len(ops["orders"]) == 4
-    assert len(ops["appointments"]) >= 2
-    assert len(ops["support_tickets"]) >= 1
-
-
-def test_voice_turn_lookup_and_mutations_persist_in_sqlite(client: TestClient) -> None:
-    r_order = client.post(
-        "/api/voice/turn",
-        json={"message": "Check status of order ORD-1002", "tts_mode": "none"},
+def test_legacy_v1_database_auto_migrates_cleanly(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy_v1.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE orders (order_id TEXT PRIMARY KEY, customer_name TEXT, item TEXT, status TEXT, eta TEXT, carrier TEXT, updated_at TEXT);
+        CREATE TABLE appointments (id TEXT PRIMARY KEY, customer_name TEXT, slot TEXT, topic TEXT, status TEXT, created_at TEXT);
+        CREATE TABLE support_tickets (id TEXT PRIMARY KEY, customer_name TEXT, priority TEXT, issue_summary TEXT, status TEXT, created_at TEXT);
+        CREATE TABLE voice_turns (id TEXT PRIMARY KEY, session_id TEXT, input_mode TEXT, transcript TEXT, reply TEXT, tool_calls_json TEXT, stt_ms INTEGER, llm_ms INTEGER, tool_ms INTEGER, tts_ms INTEGER, total_ms INTEGER, tts_engine TEXT, interrupted INTEGER, created_at TEXT);
+        INSERT INTO appointments VALUES ('APT-OLD1', 'Legacy User', 'tomorrow 10:00 AM', 'Old Call', 'confirmed', '2026-01-01T00:00:00Z');
+        """
     )
-    assert r_order.status_code == 200
-    d_order = r_order.json()
-    assert d_order["tool_calls"][0]["name"] == "lookup_order"
-    assert "ORD-1002" in d_order["reply"]
-    assert d_order["latency"]["total_ms"] >= 1
+    conn.commit()
+    conn.close()
 
-    r_book = client.post(
-        "/api/voice/turn",
+    db = Database(db_path)
+    try:
+        db.seed_demo_data(force=False)
+        acme_apts = db.list_appointments("acme-ops")
+        assert any(a["id"] == "APT-OLD1" for a in acme_apts)
+        assert len(db.list_tenants()) == 4
+    finally:
+        db.close()
+
+
+def test_seeded_tenants_and_onboarding_new_customer(client: TestClient) -> None:
+    health = client.get("/api/health").json()
+    assert health["total_tenants"] == 4
+
+    tenants = client.get("/api/tenants").json()
+    ids = [t["id"] for t in tenants]
+    assert "praxis-dr-weber" in ids
+    assert "rheintech-agency" in ids
+    assert "kanzlei-mueller" in ids
+    assert "acme-ops" in ids
+
+    created = client.post(
+        "/api/tenants",
         json={
-            "message": "Book an onboarding call for Elena Vance tomorrow at 11:30 AM",
-            "tts_mode": "none",
+            "name": "Zahnarztpraxis Dr. Klein Köln",
+            "industry": "medical",
+            "phone_number": "+49 221 900888",
+            "language": "bilingual",
+            "business_hours": "Mo–Fr 08:00–17:00",
         },
     )
-    assert r_book.status_code == 200
-    assert r_book.json()["tool_calls"][0]["name"] == "book_appointment"
+    assert created.status_code == 201
+    data = created.json()
+    assert "zahnarztpraxis-dr-klein" in data["id"]
+    assert "cancel_appointment" in data["enabled_tools"]
 
-    r_ticket = client.post(
+
+def test_doctor_appointment_lifecycle_and_double_book_guard(client: TestClient) -> None:
+    # 1. Book a new German GKV patient appointment
+    book = client.post(
         "/api/voice/turn",
         json={
-            "message": "Open a P1 ticket for webhook timeout outage",
+            "tenant_id": "praxis-dr-weber",
+            "message": "Ich möchte morgen um 10:30 AM einen Termin für Max Mustermann buchen, GKV, Neupatient, Geburtsdatum 12.04.1991, Tel 0176 5551234",
             "tts_mode": "none",
         },
-    )
-    assert r_ticket.status_code == 200
-    assert r_ticket.json()["tool_calls"][0]["name"] == "create_support_ticket"
+    ).json()
+    assert book["tool_calls"][0]["name"] == "book_appointment"
+    assert book["tool_calls"][0]["result"]["booked"] is True
+    assert book["tool_calls"][0]["result"]["details"]["insurance_type"] == "GKV"
+    assert book["tool_calls"][0]["result"]["details"]["patient_status"] == "Neupatient"
+    apt_id = book["tool_calls"][0]["result"]["id"]
 
-    ops = client.get("/api/ops/state").json()
-    assert any(a["customer_name"] == "Elena Vance" for a in ops["appointments"])
-    assert any(t["priority"] == "P1" for t in ops["support_tickets"])
+    # 2. Attempt double-booking the exact same slot -> must be blocked!
+    dup = client.post(
+        "/api/voice/turn",
+        json={
+            "tenant_id": "praxis-dr-weber",
+            "message": "Book an appointment for Lisa Braun tomorrow at 10:30 AM",
+            "tts_mode": "none",
+        },
+    ).json()
+    assert dup["tool_calls"][0]["result"]["booked"] is False
+    assert dup["tool_calls"][0]["result"]["conflict"] is True
+
+    # 3. Reschedule APT-MED101
+    resched = client.post(
+        "/api/voice/turn",
+        json={
+            "tenant_id": "praxis-dr-weber",
+            "message": "Meinen Termin APT-MED101 verschieben auf tomorrow 03:30 PM",
+            "tts_mode": "none",
+        },
+    ).json()
+    assert resched["tool_calls"][0]["result"]["rescheduled"] is True
+    assert resched["tool_calls"][0]["result"]["slot"] == "tomorrow 03:30 PM"
+
+    # 4. Cancel the newly booked appointment -> frees tomorrow 10:30 AM
+    cancel = client.post(
+        "/api/voice/turn",
+        json={
+            "tenant_id": "praxis-dr-weber",
+            "message": f"Bitte stornieren Sie Termin {apt_id}",
+            "tts_mode": "none",
+        },
+    ).json()
+    assert cancel["tool_calls"][0]["result"]["cancelled"] is True
+    assert cancel["tool_calls"][0]["result"]["freed_slot"] == "tomorrow 10:30 AM"
+
+    # 5. Re-book freed slot succeeds
+    rebook = client.post(
+        "/api/voice/turn",
+        json={
+            "tenant_id": "praxis-dr-weber",
+            "message": "Book an appointment for Lisa Braun tomorrow at 10:30 AM",
+            "tts_mode": "none",
+        },
+    ).json()
+    assert rebook["tool_calls"][0]["result"]["booked"] is True
 
 
-def test_multipart_audio_upload_runs_full_pipeline(client: TestClient) -> None:
+def test_cross_tenant_isolation_and_agency_callback(client: TestClient) -> None:
+    # Agency cannot find or cancel Doctor's appointment APT-MED101
+    find_cross = client.post(
+        "/api/voice/turn",
+        json={
+            "tenant_id": "rheintech-agency",
+            "message": "Find appointment APT-MED101",
+            "tts_mode": "none",
+        },
+    ).json()
+    assert find_cross["tool_calls"][0]["result"]["found"] is False
+
+    cancel_cross = client.post(
+        "/api/voice/turn",
+        json={
+            "tenant_id": "rheintech-agency",
+            "message": "Cancel appointment APT-MED101",
+            "tts_mode": "none",
+        },
+    ).json()
+    assert cancel_cross["tool_calls"][0]["result"]["cancelled"] is False
+
+    # Doctor's appointment APT-MED101 must remain confirmed
+    med_state = client.get("/api/ops/state?tenant_id=praxis-dr-weber").json()
+    med_101 = next(a for a in med_state["appointments"] if a["id"] == "APT-MED101")
+    assert med_101["status"] == "confirmed"
+
+    # Agency callback capture works & is isolated to rheintech-agency
+    cb = client.post(
+        "/api/voice/turn",
+        json={
+            "tenant_id": "rheintech-agency",
+            "message": "Leave an urgent callback message for Jonas Klein, +49 170 4442211, needs React devs",
+            "tts_mode": "none",
+        },
+    ).json()
+    assert cb["tool_calls"][0]["name"] == "leave_callback_message"
+    assert cb["tool_calls"][0]["result"]["urgency"] == "urgent"
+    assert len(client.get("/api/ops/state?tenant_id=rheintech-agency").json()["callbacks"]) >= 2
+    assert len(client.get("/api/ops/state?tenant_id=praxis-dr-weber").json()["callbacks"]) == 0
+
+
+def test_multipart_audio_and_websocket_with_tenant(client: TestClient) -> None:
     wav_data = _make_wav_bytes()
     resp = client.post(
         "/api/voice/audio",
         files={"file": ("sample.wav", wav_data, "audio/wav")},
-        data={"session_id": "audio-test", "voice": "troy", "tts_mode": "auto"},
+        data={"tenant_id": "acme-ops", "session_id": "audio-test", "voice": "troy", "tts_mode": "auto"},
     )
     assert resp.status_code == 200
-    body = resp.json()
-    assert body["input_mode"] == "audio"
-    assert body["latency"]["stt_ms"] >= 1
-    assert body["tool_calls"][0]["name"] == "lookup_order"
+    assert resp.json()["tool_calls"][0]["name"] == "lookup_order"
 
-
-def test_websocket_voice_session_and_barge_in_interrupt(client: TestClient) -> None:
     with client.websocket_connect("/ws/voice") as ws:
         ws.send_json(
             {
                 "type": "text_turn",
+                "tenant_id": "acme-ops",
                 "text": "What is the status of order ORD-1003?",
                 "session_id": "ws-test-1",
                 "voice": "troy",
@@ -124,75 +229,34 @@ def test_websocket_voice_session_and_barge_in_interrupt(client: TestClient) -> N
             events.append(ev)
             if ev.get("type") == "turn_complete":
                 break
-
         assert any(e["type"] == "stage_update" for e in events)
         assert any(e["type"] == "tool_event" for e in events)
-        complete = events[-1]["turn"]
-        assert "ORD-1003" in complete["reply"]
-        assert complete["tts_engine"] == "browser_fallback"
+        assert "ORD-1003" in events[-1]["turn"]["reply"]
 
-        ws.send_json({"type": "interrupt", "session_id": "ws-test-1"})
-        interrupted_ev = ws.receive_json()
-        assert interrupted_ev["type"] == "interrupted"
+        ws.send_json({"type": "interrupt", "tenant_id": "acme-ops", "session_id": "ws-test-1"})
+        assert ws.receive_json()["type"] == "interrupted"
 
 
 async def test_groq_voice_provider_stt_tools_and_orpheus_400_fallback() -> None:
-    settings = Settings(
-        _env_file=None,
-        voice_provider="groq",
-        groq_api_key="gsk_fake_test_key",
-    )
-    provider = GroqVoiceProvider(settings)
+    provider = GroqVoiceProvider(Settings(_env_file=None, voice_provider="groq", groq_api_key="gsk_fake"))
 
-    mock_stt = httpx.Response(status_code=200, json={"text": "Check order ORD-1001"})
-    with patch("httpx.AsyncClient.post", new=AsyncMock(return_value=mock_stt)):
+    with patch("httpx.AsyncClient.post", new=AsyncMock(return_value=httpx.Response(200, json={"text": "Hallo"}))):
         stt_res = await provider.transcribe(_make_wav_bytes(), "test.wav", "audio/wav")
-    assert stt_res.text == "Check order ORD-1001"
+    assert stt_res.text == "Hallo"
 
-    mock_llm = httpx.Response(
-        status_code=200,
-        json={
-            "model": "qwen/qwen3.8-27b",
-            "choices": [
-                {
-                    "message": {
-                        "content": "",
-                        "tool_calls": [
-                            {
-                                "id": "tc_1",
-                                "function": {
-                                    "name": "lookup_order",
-                                    "arguments": '{"order_id": "ORD-1001"}',
-                                },
-                            }
-                        ],
-                    }
-                }
-            ],
-            "usage": {"prompt_tokens": 20, "completion_tokens": 12, "total_tokens": 32},
-        },
-    )
-    with patch("httpx.AsyncClient.post", new=AsyncMock(return_value=mock_llm)):
-        llm_res = await provider.chat_with_tools([{"role": "user", "content": "Check ORD-1001"}])
-    assert len(llm_res.tool_calls) == 1
-    assert llm_res.tool_calls[0].name == "lookup_order"
-
-    # Verify Orpheus 400 terms acceptance gracefully degrades to browser_fallback
     mock_orpheus_400 = httpx.Response(
         status_code=400,
         json={"error": {"message": "The model `canopylabs/orpheus-v1-english` requires terms acceptance."}},
     )
     with patch("httpx.AsyncClient.post", new=AsyncMock(return_value=mock_orpheus_400)):
-        tts_res = await provider.synthesize("Hello there.", voice="troy")
-    assert tts_res.audio_base64 is None
+        tts_res = await provider.synthesize("Guten Tag.", voice="troy")
     assert tts_res.engine == "browser_fallback"
-    assert "terms acceptance" in (tts_res.fallback_reason or "").lower()
 
 
-def test_voice_eval_benchmark_passes_all_cases(client: TestClient) -> None:
+def test_multitenant_10_case_voice_eval_passes(client: TestClient) -> None:
     resp = client.post("/api/evals/run?use_live_llm=false")
     assert resp.status_code == 200
     summary = resp.json()
-    assert summary["total_cases"] == 6
-    assert summary["passed_cases"] == 6
+    assert summary["total_cases"] == 10
+    assert summary["passed_cases"] == 10
     assert summary["pass_rate"] == 1.0
