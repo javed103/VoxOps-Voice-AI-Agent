@@ -115,6 +115,7 @@ class HealthResponse(BaseModel):
     voices: list[str]
     total_turns: int = 0
     total_tenants: int = 0
+    twilio_sms_configured: bool = False
 
 
 class VoiceEvalCaseResult(BaseModel):
@@ -200,3 +201,9 @@ class SimulatedCallResponse(BaseModel):
     twiml_preview: str
     voice_turn: VoiceTurnResponse
     notifications: list[NotificationEventOut] = Field(default_factory=list)
+
+
+class TenantPhoneUpdateRequest(BaseModel):
+    """Payload for PATCH /api/tenants/{tenant_id}/phone."""
+
+    phone_number: str = Field(..., min_length=4, max_length=40)

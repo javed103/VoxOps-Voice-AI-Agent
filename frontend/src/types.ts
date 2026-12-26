@@ -68,6 +68,7 @@ export interface HealthResponse {
   voices: string[];
   total_turns: number;
   total_tenants: number;
+  twilio_sms_configured?: boolean;
 }
 
 export interface OrderRecord {

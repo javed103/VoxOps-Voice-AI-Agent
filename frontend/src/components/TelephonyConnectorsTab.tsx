@@ -5,6 +5,7 @@ import {
   fetchNotifications,
   simulateInboundCall,
   updateIntegrations,
+  updateTenantPhone,
 } from "../api";
 import type {
   NotificationEvent,
@@ -40,6 +41,11 @@ export default function TelephonyConnectorsTab({
   const [simResult, setSimResult] = useState<SimulatedCallResponse | null>(null);
   const [showTwiml, setShowTwiml] = useState(false);
 
+  // Live Twilio DID binding state
+  const [livePhoneInput, setLivePhoneInput] = useState<string>(activeTenant?.phone_number || "");
+  const [savingPhone, setSavingPhone] = useState(false);
+  const [phoneNotice, setPhoneNotice] = useState<string | null>(null);
+
   const load = useCallback(async () => {
     if (!activeTenant) return;
     setError(null);
@@ -58,10 +64,30 @@ export default function TelephonyConnectorsTab({
   useEffect(() => {
     if (activeTenant) {
       setToNumber(activeTenant.phone_number);
+      setLivePhoneInput(activeTenant.phone_number);
+      setPhoneNotice(null);
       setSaveNotice(null);
       void load();
     }
   }, [activeTenant, load]);
+
+  const handleSavePhone = async () => {
+    if (!activeTenant || livePhoneInput.trim().length < 4) return;
+    setSavingPhone(true);
+    setPhoneNotice(null);
+    setError(null);
+    try {
+      const updated = await updateTenantPhone(activeTenant.id, livePhoneInput.trim());
+      setToNumber(updated.phone_number);
+      setLivePhoneInput(updated.phone_number);
+      setPhoneNotice(`Bound ${updated.phone_number}`);
+      onSimulatedCall(updated.id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update tenant phone number.");
+    } finally {
+      setSavingPhone(false);
+    }
+  };
 
   const handleSimulate = async (e: FormEvent) => {
     e.preventDefault();
@@ -124,14 +150,18 @@ export default function TelephonyConnectorsTab({
         onSubmit={handleSimulate}
         className="space-y-2.5 rounded-xl border border-indigo-500/30 bg-indigo-950/20 p-3"
       >
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="inline-flex items-center gap-1.5 font-semibold text-indigo-200">
             <PhoneCall className="h-3.5 w-3.5 text-indigo-400" />
             Inbound PSTN Call Simulator (DID → Tenant)
           </span>
           <span className="rounded bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
-            POST /api/telephony/twilio/incoming
+            /incoming → /gather
           </span>
+        </div>
+        <div className="text-[10px] text-slate-400">
+          Live webhooks: <span className="font-mono text-slate-300">POST /api/telephony/twilio/incoming</span> &amp;{" "}
+          <span className="font-mono text-slate-300">POST /api/telephony/twilio/gather</span>
         </div>
 
         <div className="grid gap-2 sm:grid-cols-2">
@@ -219,6 +249,35 @@ export default function TelephonyConnectorsTab({
               Connector &amp; DSGVO Settings ({activeTenant?.id})
             </span>
             {saveNotice && <span className="text-[10px] text-emerald-300">{saveNotice}</span>}
+          </div>
+
+          <div className="space-y-1 rounded-lg border border-indigo-500/20 bg-slate-900/70 p-2">
+            <div className="flex items-center justify-between gap-2">
+              <label className="text-[10px] font-medium text-indigo-200">
+                Live Twilio Phone Number (DID)
+              </label>
+              {phoneNotice && <span className="text-[10px] text-emerald-300">{phoneNotice}</span>}
+            </div>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={livePhoneInput}
+                onChange={(e) => setLivePhoneInput(e.target.value)}
+                placeholder="+49 176 ... or +1 ..."
+                className="flex-1 rounded-lg border border-slate-800 bg-slate-950 px-2 py-1.5 font-mono text-[11px] text-slate-100 focus:border-indigo-500 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => void handleSavePhone()}
+                disabled={savingPhone || livePhoneInput.trim().length < 4}
+                className="shrink-0 rounded-lg bg-indigo-600 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+              >
+                {savingPhone ? "Saving..." : "Save Number"}
+              </button>
+            </div>
+            <div className="text-[10px] text-slate-500">
+              Paste your Twilio trial number (or forwarded German line) to route live phone calls to this office.
+            </div>
           </div>
 
           <div className="grid gap-2 sm:grid-cols-2">

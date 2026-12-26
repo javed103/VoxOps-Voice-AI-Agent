@@ -22,7 +22,7 @@ from app.voice.tools import execute_tool, get_tools_schema
 StageEmitter = Callable[[dict[str, Any]], Awaitable[None]]
 
 
-def build_tenant_system_prompt(tenant: dict[str, Any]) -> str:
+def build_tenant_system_prompt(tenant: dict[str, Any], caller_phone: str = "") -> str:
     """Construct a tenant-specific bilingual system prompt for German/EU phone reception."""
     enabled_tools: list[str] = tenant.get("enabled_tools") or []
     intake_fields: list[str] = tenant.get("intake_fields") or []
@@ -37,10 +37,19 @@ def build_tenant_system_prompt(tenant: dict[str, Any]) -> str:
     else:
         lang_rule = "Always respond in clear, friendly English."
 
+    caller_id_line = ""
+    clean_caller = caller_phone.strip()
+    if clean_caller and clean_caller.lower() != "unknown":
+        caller_id_line = (
+            f"Caller Phone Number (from Caller ID): {clean_caller}. "
+            "You may use this number automatically for booking or callback unless the caller gives another number.\n"
+        )
+
     return (
         f"You are the AI Phone Receptionist for {tenant['name']} (industry={tenant['industry']}, hours={tenant['business_hours']}).\n"
         f"Tenant ID: {tenant['id']}\n"
         f"Inbound Phone: {tenant['phone_number']}\n"
+        f"{caller_id_line}"
         f"Language Rule: {lang_rule}\n"
         f"Key Intake Fields to collect/record when relevant: {intake_list}.\n"
         f"Office-Specific Instructions: {tenant.get('custom_instructions', '')}\n\n"
@@ -72,6 +81,7 @@ async def run_voice_turn(
     history: list[ConversationTurn] | None = None,
     emitter: StageEmitter | None = None,
     force_mock: bool = False,
+    caller_phone: str = "",
 ) -> VoiceTurnResponse:
     """Execute one tenant-scoped voice turn and record latency waterfall metrics."""
     overall_started = time.perf_counter()
@@ -123,7 +133,7 @@ async def run_voice_turn(
         transcript = "Hello"
 
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": build_tenant_system_prompt(tenant)}
+        {"role": "system", "content": build_tenant_system_prompt(tenant, caller_phone=caller_phone)}
     ]
     for turn in (history or [])[-8:]:
         messages.append({"role": turn.role, "content": turn.content})
@@ -182,7 +192,13 @@ async def run_voice_turn(
                 }
             )
 
-        dispatch_post_turn_events(db=db, tenant=tenant, tool_calls=tool_records)
+        await dispatch_post_turn_events(
+            db=db,
+            tenant=tenant,
+            tool_calls=tool_records,
+            caller_phone=caller_phone,
+            settings=settings,
+        )
 
         second_llm = await provider.chat_with_tools(messages=messages, tools=None)
         llm_ms += second_llm.latency_ms

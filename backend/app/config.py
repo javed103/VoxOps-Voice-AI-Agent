@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "VoxOps"
-    app_version: str = "0.3.0"
+    app_version: str = "0.4.0"
     app_env: str = "development"
 
     voice_provider: str = "groq"
@@ -34,6 +34,12 @@ class Settings(BaseSettings):
     groq_base_url: str = "https://api.groq.com/openai/v1"
     request_timeout_seconds: float = 30.0
 
+    # Optional Twilio live SMS & fallback routing settings
+    twilio_account_sid: str = ""
+    twilio_auth_token: str = ""
+    twilio_sms_from: str = ""
+    twilio_default_tenant_id: str = ""
+
     database_path: str = DEFAULT_DB_PATH
     auto_seed: bool = True
     cors_origins: str = "http://localhost:5173,http://localhost:5174"
@@ -42,6 +48,15 @@ class Settings(BaseSettings):
     def cors_origin_list(self) -> list[str]:
         """Return configured CORS origins as a trimmed list."""
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+    @property
+    def twilio_sms_configured(self) -> bool:
+        """Return True when real Twilio REST SMS credentials are configured."""
+        return bool(
+            self.twilio_account_sid.strip()
+            and self.twilio_auth_token.strip()
+            and self.twilio_sms_from.strip()
+        )
 
 
 @lru_cache(maxsize=1)

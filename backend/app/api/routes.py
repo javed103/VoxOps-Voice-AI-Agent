@@ -32,6 +32,7 @@ from app.models.schemas import (
     TenantIntegrationOut,
     TenantIntegrationUpdate,
     TenantOut,
+    TenantPhoneUpdateRequest,
     VoiceEvalCaseResult,
     VoiceEvalSummary,
     VoiceTurnRequest,
@@ -39,7 +40,11 @@ from app.models.schemas import (
 )
 from app.voice.pipeline import run_voice_turn
 from app.voice.providers import VoiceProviderError, resolve_voice_provider
-from app.voice.telephony import build_twiml_greeting
+from app.voice.telephony import (
+    build_twiml_gather_reply,
+    build_twiml_greeting,
+    detect_call_intent,
+)
 
 router = APIRouter()
 
@@ -65,6 +70,7 @@ async def get_health(
         voices=AVAILABLE_VOICES,
         total_turns=db.get_total_turns(),
         total_tenants=len(tenants),
+        twilio_sms_configured=settings.twilio_sms_configured,
     )
 
 
@@ -129,15 +135,55 @@ async def list_tenant_notifications(
     return [NotificationEventOut(**evt) for evt in db.list_notifications(tenant_id, limit=limit)]
 
 
+@router.patch("/api/tenants/{tenant_id}/phone", response_model=TenantOut)
+async def update_tenant_phone(
+    tenant_id: str,
+    payload: TenantPhoneUpdateRequest,
+    db: Database = Depends(get_db),
+) -> TenantOut:
+    """Bind or update a customer tenant's inbound phone number (e.g., live Twilio DID)."""
+    updated = db.update_tenant_phone(tenant_id, payload.phone_number)
+    if updated is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tenant not found.")
+    return TenantOut(**updated)
+
+
+def _resolve_twilio_tenant(
+    db: Database,
+    settings: Settings,
+    tenant_id_param: str | None = None,
+    to_number: str = "",
+    forwarded_from: str = "",
+) -> dict[str, Any] | None:
+    """Resolve the owning tenant for an inbound Twilio call or <Gather> callback."""
+    if tenant_id_param:
+        found = db.get_tenant(tenant_id_param)
+        if found is not None:
+            return found
+    if to_number:
+        found = db.get_tenant_by_phone(to_number)
+        if found is not None:
+            return found
+    if forwarded_from:
+        found = db.get_tenant_by_phone(forwarded_from)
+        if found is not None:
+            return found
+    if settings.twilio_default_tenant_id.strip():
+        return db.get_tenant(settings.twilio_default_tenant_id.strip())
+    return None
+
+
 @router.post("/api/telephony/twilio/incoming")
 async def twilio_incoming_webhook(
-    To: str = Form(...),
+    To: str = Form(default=""),
     From: str = Form(default="unknown"),
+    ForwardedFrom: str = Form(default=""),
     CallSid: str = Form(default="CA-SIM"),
     db: Database = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> Response:
-    """Twilio-compatible inbound Voice webhook routing German +49 DID numbers to tenant_id."""
-    tenant = db.get_tenant_by_phone(To)
+    """Twilio-compatible inbound Voice webhook routing German/E.164 DID numbers to tenant_id."""
+    tenant = _resolve_twilio_tenant(db, settings, to_number=To, forwarded_from=ForwardedFrom)
     if tenant is None:
         fallback_xml = (
             '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -149,12 +195,113 @@ async def twilio_incoming_webhook(
     db.record_notification(
         tenant_id=tenant["id"],
         channel="pstn_inbound",
-        recipient=To,
+        recipient=To or tenant["phone_number"],
         status="answered",
         summary=f"Inbound call from {From} ({CallSid}) routed to {tenant['name']}",
-        payload={"from": From, "to": To, "call_sid": CallSid},
+        payload={"from": From, "to": To, "forwarded_from": ForwardedFrom, "call_sid": CallSid},
     )
     twiml = build_twiml_greeting(tenant, integration)
+    return Response(content=twiml, media_type="application/xml")
+
+
+@router.post("/api/telephony/twilio/gather")
+async def twilio_gather_webhook(
+    SpeechResult: str = Form(default=""),
+    Confidence: str = Form(default=""),
+    CallSid: str = Form(default="CA-LIVE"),
+    From: str = Form(default=""),
+    To: str = Form(default=""),
+    ForwardedFrom: str = Form(default=""),
+    tenant_id: str | None = Query(default=None),
+    db: Database = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> Response:
+    """Multi-turn Twilio <Gather input='speech'> callback executing VoxOps voice turns."""
+    tenant = _resolve_twilio_tenant(
+        db,
+        settings,
+        tenant_id_param=tenant_id,
+        to_number=To,
+        forwarded_from=ForwardedFrom,
+    )
+    if tenant is None:
+        fallback_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            "<Response><Say language=\"de-DE\">Diese Rufnummer ist keinem VoxOps Konto zugeordnet.</Say></Response>"
+        )
+        return Response(content=fallback_xml, media_type="application/xml", status_code=404)
+
+    integration = db.get_tenant_integration(tenant["id"])
+    spoken_input = SpeechResult.strip()
+    is_en = tenant.get("language") == "en"
+
+    if not spoken_input:
+        retry_msg = (
+            "I did not hear anything. How can I help you today?"
+            if is_en
+            else "Ich habe Sie leider nicht gehört. Wie kann ich Ihnen helfen?"
+        )
+        return Response(
+            content=build_twiml_gather_reply(tenant, integration, retry_msg),
+            media_type="application/xml",
+        )
+
+    intent = detect_call_intent(spoken_input)
+    transfer_number = str(integration.get("fallback_transfer_number") or "").strip()
+    if intent == "transfer" and transfer_number:
+        db.record_notification(
+            tenant_id=tenant["id"],
+            channel="pstn_transfer",
+            recipient=transfer_number,
+            status="transferring",
+            summary=f"Transferring caller {From or 'unknown'} ({CallSid}) to {transfer_number}",
+            payload={"from": From, "call_sid": CallSid, "utterance": spoken_input},
+        )
+        transfer_msg = (
+            "Of course, I am connecting you to a team member now."
+            if is_en
+            else "Selbstverständlich, ich verbinde Sie jetzt mit einem Mitarbeiter."
+        )
+        return Response(
+            content=build_twiml_gather_reply(
+                tenant,
+                integration,
+                transfer_msg,
+                transfer_number=transfer_number,
+            ),
+            media_type="application/xml",
+        )
+
+    session_id = f"twilio-{CallSid}"
+    raw_history = db.get_session_history(session_id, tenant_id=tenant["id"], limit=8)
+    history = [ConversationTurn(role=item["role"], content=item["content"]) for item in raw_history]  # type: ignore[arg-type]
+
+    try:
+        turn = await run_voice_turn(
+            db=db,
+            settings=settings,
+            session_id=session_id,
+            tenant_id=tenant["id"],
+            voice=settings.tts_voice,
+            tts_mode="none",
+            text_input=spoken_input,
+            history=history,
+            caller_phone=From,
+        )
+        reply_text = turn.reply
+    except Exception:
+        reply_text = (
+            "Sorry, I had a brief technical issue. Could you please repeat that?"
+            if is_en
+            else "Entschuldigung, es gab ein kurzes technisches Problem. Könnten Sie das bitte wiederholen?"
+        )
+
+    twiml = build_twiml_gather_reply(
+        tenant,
+        integration,
+        reply_text,
+        end_call=(intent == "hangup"),
+    )
     return Response(content=twiml, media_type="application/xml")
 
 
@@ -192,6 +339,7 @@ async def simulate_inbound_call(
             voice=settings.tts_voice,
             tts_mode=payload.tts_mode,
             text_input=payload.utterance,
+            caller_phone=payload.from_number,
         )
     except VoiceProviderError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc

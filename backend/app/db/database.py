@@ -187,8 +187,24 @@ def slugify_tenant_id(name: str) -> str:
 
 
 def normalize_phone(phone: str) -> str:
-    """Normalize phone numbers for reliable DID-to-tenant lookup."""
-    return re.sub(r"[^0-9+]", "", phone.strip())
+    """Normalize phone numbers for reliable DID-to-tenant lookup (converts 00 prefix to +)."""
+    cleaned = re.sub(r"[^0-9+]", "", phone.strip())
+    if cleaned.startswith("00") and len(cleaned) > 4:
+        cleaned = "+" + cleaned[2:]
+    return cleaned
+
+
+def _phone_variants(phone: str) -> set[str]:
+    """Return normalized phone variants so German local 0176... matches E.164 +49176..."""
+    norm = normalize_phone(phone)
+    if not norm:
+        return set()
+    variants = {norm}
+    if norm.startswith("0") and not norm.startswith("00") and len(norm) >= 7:
+        variants.add("+49" + norm[1:])
+    elif norm.startswith("+49") and len(norm) >= 9:
+        variants.add("0" + norm[3:])
+    return variants
 
 
 class Database:
@@ -572,15 +588,65 @@ class Database:
 
     def get_tenant_by_phone(self, phone_number: str) -> dict[str, Any] | None:
         """Resolve an inbound German/EU phone number (DID) to its owning tenant."""
-        target = normalize_phone(phone_number)
-        if not target:
+        target_variants = _phone_variants(phone_number)
+        if not target_variants:
             return None
         with self._lock:
             rows = self._conn.execute("SELECT * FROM tenants").fetchall()
             for row in rows:
-                if normalize_phone(str(row["phone_number"])) == target:
+                if _phone_variants(str(row["phone_number"])) & target_variants:
                     return self._decode_tenant(row)
         return None
+
+    def update_tenant_phone(self, tenant_id: str, phone_number: str) -> dict[str, Any] | None:
+        """Update a tenant's inbound DID phone number (e.g., to bind a live Twilio number)."""
+        clean_phone = phone_number.strip()
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE tenants SET phone_number = ? WHERE id = ?",
+                (clean_phone, tenant_id),
+            )
+            self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = self._conn.execute("SELECT * FROM tenants WHERE id = ?", (tenant_id,)).fetchone()
+            return self._decode_tenant(row) if row else None
+
+    def get_session_history(
+        self,
+        session_id: str,
+        tenant_id: str | None = None,
+        limit: int = 8,
+    ) -> list[dict[str, str]]:
+        """Return chronological user/assistant conversation turns for a CallSid/session."""
+        with self._lock:
+            if tenant_id:
+                rows = self._conn.execute(
+                    """
+                    SELECT transcript, reply FROM voice_turns
+                    WHERE session_id = ? AND tenant_id = ?
+                    ORDER BY created_at DESC LIMIT ?
+                    """,
+                    (session_id, tenant_id, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT transcript, reply FROM voice_turns
+                    WHERE session_id = ?
+                    ORDER BY created_at DESC LIMIT ?
+                    """,
+                    (session_id, limit),
+                ).fetchall()
+        history: list[dict[str, str]] = []
+        for r in reversed(rows):
+            transcript = str(r["transcript"] or "").strip()
+            reply = str(r["reply"] or "").strip()
+            if transcript:
+                history.append({"role": "user", "content": transcript})
+            if reply:
+                history.append({"role": "assistant", "content": reply})
+        return history
 
     # ------------------------------------------------------------------
     # Per-Tenant Integrations & Outbound Notification Log

@@ -97,6 +97,16 @@ export async function runVoiceEvals(useLiveLlm: boolean): Promise<VoiceEvalSumma
   return (await resp.json()) as VoiceEvalSummary;
 }
 
+export async function updateTenantPhone(tenantId: string, phoneNumber: string): Promise<TenantInfo> {
+  const resp = await fetch(`/api/tenants/${encodeURIComponent(tenantId)}/phone`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ phone_number: phoneNumber }),
+  });
+  if (!resp.ok) throw new Error(await parseError(resp));
+  return (await resp.json()) as TenantInfo;
+}
+
 export async function fetchIntegrations(tenantId: string): Promise<TenantIntegration> {
   const resp = await fetch(`/api/tenants/${encodeURIComponent(tenantId)}/integrations`);
   if (!resp.ok) throw new Error(await parseError(resp));

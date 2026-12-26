@@ -18,6 +18,7 @@ from app.db.database import Database
 from app.dependencies import get_db, get_ws_db
 from app.main import app
 from app.voice.providers import GroqVoiceProvider
+from app.voice.telephony import send_twilio_sms
 
 
 def _make_wav_bytes() -> bytes:
@@ -326,3 +327,136 @@ def test_tenant_integrations_get_and_update(client: TestClient) -> None:
     assert updated["calendar_id"] == "dr-weber-main"
     assert updated["sms_confirmations"] is False
     assert updated["fallback_transfer_number"] == "+49 241 900188"
+
+
+def test_update_tenant_phone_and_forwarded_from_routing(client: TestClient) -> None:
+    patch_res = client.patch(
+        "/api/tenants/praxis-dr-weber/phone",
+        json={"phone_number": "+49 176 77880390"},
+    )
+    assert patch_res.status_code == 200
+    assert patch_res.json()["phone_number"] == "+49 176 77880390"
+
+    # German local format 0176... matches stored +49 176...
+    incoming_local = client.post(
+        "/api/telephony/twilio/incoming",
+        data={"To": "017677880390", "From": "+49 170 1112233", "CallSid": "CA-LOCAL-1"},
+    )
+    assert incoming_local.status_code == 200
+    assert "Hausarztpraxis Dr. Weber" in incoming_local.text
+    assert "tenant_id=praxis-dr-weber" in incoming_local.text
+
+    # ForwardedFrom routes call even if Twilio To is a separate trunk number
+    incoming_fwd = client.post(
+        "/api/telephony/twilio/incoming",
+        data={
+            "To": "+15551234567",
+            "ForwardedFrom": "0049 176 77880390",
+            "From": "+49 170 1112233",
+            "CallSid": "CA-FWD-1",
+        },
+    )
+    assert incoming_fwd.status_code == 200
+    assert "Hausarztpraxis Dr. Weber" in incoming_fwd.text
+
+    missing = client.patch("/api/tenants/does-not-exist/phone", json={"phone_number": "+49 176 000"})
+    assert missing.status_code == 404
+
+
+def test_twilio_live_gather_multiturn_transfer_and_hangup(client: TestClient) -> None:
+    call_sid = "CA-MULTI-42"
+    caller = "+49 176 99887766"
+
+    # Turn 1: Ask for available slots
+    t1 = client.post(
+        "/api/telephony/twilio/gather?tenant_id=praxis-dr-weber",
+        data={
+            "CallSid": call_sid,
+            "From": caller,
+            "To": "+49 241 900100",
+            "SpeechResult": "Welche Termine sind morgen frei?",
+        },
+    )
+    assert t1.status_code == 200
+    assert "application/xml" in t1.headers.get("content-type", "")
+    assert "<Gather" in t1.text
+    assert "Polly." in t1.text
+
+    # Turn 2: Book appointment in the same CallSid session (history + Caller ID)
+    t2 = client.post(
+        "/api/telephony/twilio/gather?tenant_id=praxis-dr-weber",
+        data={
+            "CallSid": call_sid,
+            "From": caller,
+            "To": "+49 241 900100",
+            "SpeechResult": "Ich möchte morgen um 10:30 AM einen Termin für Anna Schmidt buchen, GKV, Tel 0176 99887766",
+        },
+    )
+    assert t2.status_code == 200
+    assert "APT-" in t2.text
+    assert "<Gather" in t2.text
+
+    # Verify history recorded for this CallSid & appointment saved
+    ops = client.get("/api/ops/state?tenant_id=praxis-dr-weber").json()
+    session_turns = [t for t in ops["recent_turns"] if t["session_id"] == f"twilio-{call_sid}"]
+    assert len(session_turns) == 2
+
+    # Turn 3: Request human transfer -> emits <Dial> to fallback_transfer_number
+    t3 = client.post(
+        "/api/telephony/twilio/gather?tenant_id=praxis-dr-weber",
+        data={
+            "CallSid": call_sid,
+            "From": caller,
+            "To": "+49 241 900100",
+            "SpeechResult": "Bitte verbinden Sie mich mit einem Mitarbeiter",
+        },
+    )
+    assert t3.status_code == 200
+    assert "<Dial>+49 241 900199</Dial>" in t3.text
+
+    # Turn 4: Goodbye -> emits <Hangup/>
+    t4 = client.post(
+        "/api/telephony/twilio/gather?tenant_id=praxis-dr-weber",
+        data={
+            "CallSid": call_sid,
+            "From": caller,
+            "To": "+49 241 900100",
+            "SpeechResult": "Vielen Dank, das war alles, auf Wiederhören!",
+        },
+    )
+    assert t4.status_code == 200
+    assert "<Hangup/>" in t4.text
+
+
+async def test_send_twilio_sms_live_rest_call() -> None:
+    cfg = Settings(
+        _env_file=None,
+        twilio_account_sid="AC1234567890",
+        twilio_auth_token="secret_token",
+        twilio_sms_from="+15005550006",
+    )
+    captured: dict[str, object] = {}
+
+    async def fake_post(self, url, auth=None, data=None):  # type: ignore[no-untyped-def]
+        captured["url"] = url
+        captured["auth"] = auth
+        captured["data"] = data
+        return httpx.Response(201, json={"sid": "SM999888"})
+
+    with patch("httpx.AsyncClient.post", new=fake_post):
+        status_label, meta = await send_twilio_sms(
+            settings=cfg,
+            to_number="0176 77880390",
+            body="Ihr Termin ist bestätigt.",
+        )
+
+    assert status_label == "sent_twilio"
+    assert meta["twilio_sid"] == "SM999888"
+    assert meta["to"] == "+4917677880390"
+    assert captured["url"] == "https://api.twilio.com/2010-04-01/Accounts/AC1234567890/Messages.json"
+    assert captured["auth"] == ("AC1234567890", "secret_token")
+    assert captured["data"] == {
+        "From": "+15005550006",
+        "To": "+4917677880390",
+        "Body": "Ihr Termin ist bestätigt.",
+    }
