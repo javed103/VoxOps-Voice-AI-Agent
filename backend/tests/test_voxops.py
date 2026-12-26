@@ -17,8 +17,9 @@ from app.config import DEFAULT_DB_PATH, Settings, get_settings
 from app.db.database import Database
 from app.dependencies import get_db, get_ws_db
 from app.main import app
+from app.voice.pipeline import build_tenant_system_prompt
 from app.voice.providers import GroqVoiceProvider
-from app.voice.telephony import send_twilio_sms
+from app.voice.telephony import build_twiml_gather_reply, send_twilio_sms
 
 
 def _make_wav_bytes() -> bytes:
@@ -546,3 +547,31 @@ def test_twilio_absolute_https_gather_action_behind_tunnel(client: TestClient) -
     )
     assert gather.status_code == 200
     assert expected_action in gather.text
+
+
+def test_bilingual_instant_english_switch_twiml_and_prompt() -> None:
+    tenant = {
+        "id": "praxis-dr-weber",
+        "name": "Praxis Dr. Weber",
+        "industry": "medical",
+        "phone_number": "+49 15888 623971",
+        "language": "bilingual",
+        "business_hours": "Mo-Fr 08:00-18:00",
+        "intake_fields": ["patient_name", "insurance_type", "date_of_birth", "reason_for_visit"],
+        "enabled_tools": ["list_available_slots", "book_appointment"],
+        "custom_instructions": "",
+    }
+    twiml = build_twiml_gather_reply(
+        tenant=tenant,
+        integration={},
+        reply_text="Hallo, I can help in English.",
+        caller_text="Hallo, wie heißt das speak english?",
+    )
+    assert 'voice="Polly.Joanna"' in twiml
+    assert 'language="en-US"' in twiml
+
+    prompt = build_tenant_system_prompt(tenant, caller_phone="+4917677880390")
+    assert "100% pure English" in prompt
+    assert "2 to 3 short turns" in prompt
+    assert "NEVER re-ask any detail" in prompt
+    assert "IMMEDIATELY call list_available_slots" in prompt

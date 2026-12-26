@@ -62,13 +62,21 @@ _HANGUP_PHRASES = (
 )
 
 
-def _twilio_voice_and_lang(tenant: dict[str, Any], spoken_text: str = "") -> tuple[str, str]:
+def _twilio_voice_and_lang(
+    tenant: dict[str, Any],
+    spoken_text: str = "",
+    caller_text: str = "",
+) -> tuple[str, str]:
     """Select an appropriate Twilio Polly neural voice and BCP-47 speech language."""
     lang = str(tenant.get("language") or "bilingual")
     if lang == "en":
         return ("Polly.Joanna", "en-US")
     if lang == "de":
         return ("Polly.Vicki", "de-DE")
+
+    caller_lower = caller_text.lower()
+    if "english" in caller_lower or "englisch" in caller_lower:
+        return ("Polly.Joanna", "en-US")
 
     lower = spoken_text.lower()
     has_umlaut = any(ch in lower for ch in "äöüß")
@@ -132,6 +140,7 @@ def build_twiml_gather_reply(
     action_url: str = "/api/telephony/twilio/gather",
     end_call: bool = False,
     transfer_number: str = "",
+    caller_text: str = "",
 ) -> str:
     """Build TwiML response speaking the assistant reply, then looping, transferring, or hanging up."""
     spoken = reply_text.strip() or (
@@ -139,7 +148,7 @@ def build_twiml_gather_reply(
         if tenant.get("language") == "en"
         else "Entschuldigung, das habe ich nicht verstanden. Könnten Sie das bitte wiederholen?"
     )
-    voice, lang = _twilio_voice_and_lang(tenant, spoken)
+    voice, lang = _twilio_voice_and_lang(tenant, spoken, caller_text=caller_text)
     clean_transfer = transfer_number.strip()
 
     if clean_transfer:

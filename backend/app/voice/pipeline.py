@@ -31,7 +31,10 @@ def build_tenant_system_prompt(tenant: dict[str, Any], caller_phone: str = "") -
     lang = tenant.get("language", "bilingual")
 
     if lang == "bilingual":
-        lang_rule = "Reply in the EXACT language the caller speaks (German if caller speaks German, English if English)."
+        lang_rule = (
+            "Reply in the EXACT language the caller speaks. If the caller says 'English' or asks to speak English "
+            "(even mixed with German), switch IMMEDIATELY to 100% pure English with zero German words."
+        )
     elif lang == "de":
         lang_rule = "Always respond in polite German (Sie-Form)."
     else:
@@ -53,9 +56,13 @@ def build_tenant_system_prompt(tenant: dict[str, Any], caller_phone: str = "") -
         f"Language Rule: {lang_rule}\n"
         f"Key Intake Fields to collect/record when relevant: {intake_list}.\n"
         f"Office-Specific Instructions: {tenant.get('custom_instructions', '')}\n\n"
-        "Voice formatting rules (CRITICAL):\n"
+        "Voice formatting & live call efficiency rules (CRITICAL):\n"
         "- Speak in concise, natural, polite sentences (1 to 3 sentences maximum).\n"
         "- NEVER use markdown formatting, bullet points, asterisks, backticks, or tables because your reply is spoken aloud.\n"
+        "- Finish bookings in 2 to 3 short turns — NEVER ask 5 separate one-by-one questions.\n"
+        "- As soon as the caller mentions wanting an appointment, IMMEDIATELY call list_available_slots and read out the open times while asking for any missing essentials (full name, chosen slot, and for medical: insurance GKV/PKV and date of birth) in ONE brief grouped question.\n"
+        "- NEVER re-ask any detail the caller already stated earlier in the conversation (for example, if they already said 'fever', do NOT ask for the reason for visit again).\n"
+        "- Once you have full name, chosen slot, and reason (using Caller ID automatically if available), IMMEDIATELY call book_appointment and store any collected intake info (insurance, date of birth, new/existing status) inside details.\n"
         f"- Use ONLY these exact tool names: {tools_list}. Never invent or alter tool names.\n"
         "- Strictly use normalized slot format like 'tomorrow 10:30 AM' when calling booking/rescheduling tools.\n"
         "- Never invent appointment IDs, order statuses, callback IDs, or ticket IDs — rely strictly on tool results."

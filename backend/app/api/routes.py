@@ -387,6 +387,7 @@ async def twilio_gather_webhook(
         reply_text,
         action_url=gather_url,
         end_call=(intent == "hangup"),
+        caller_text=spoken_input,
     )
     return Response(content=twiml, media_type="application/xml")
 
