@@ -154,8 +154,10 @@ def _resolve_twilio_tenant(
     tenant_id_param: str | None = None,
     to_number: str = "",
     forwarded_from: str = "",
+    from_number: str = "",
+    direction: str = "",
 ) -> dict[str, Any] | None:
-    """Resolve the owning tenant for an inbound Twilio call or <Gather> callback."""
+    """Resolve the owning tenant for inbound calls or Twilio One Console outbound test calls."""
     if tenant_id_param:
         found = db.get_tenant(tenant_id_param)
         if found is not None:
@@ -168,6 +170,10 @@ def _resolve_twilio_tenant(
         found = db.get_tenant_by_phone(forwarded_from)
         if found is not None:
             return found
+    if direction.startswith("outbound") and from_number:
+        found = db.get_tenant_by_phone(from_number)
+        if found is not None:
+            return found
     if settings.twilio_default_tenant_id.strip():
         return db.get_tenant(settings.twilio_default_tenant_id.strip())
     return None
@@ -178,12 +184,22 @@ async def twilio_incoming_webhook(
     To: str = Form(default=""),
     From: str = Form(default="unknown"),
     ForwardedFrom: str = Form(default=""),
+    Direction: str = Form(default="inbound"),
     CallSid: str = Form(default="CA-SIM"),
+    tenant_id: str | None = Query(default=None),
     db: Database = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> Response:
-    """Twilio-compatible inbound Voice webhook routing German/E.164 DID numbers to tenant_id."""
-    tenant = _resolve_twilio_tenant(db, settings, to_number=To, forwarded_from=ForwardedFrom)
+    """Twilio-compatible inbound (and outbound Try-It-Out) Voice webhook routing to tenant_id."""
+    tenant = _resolve_twilio_tenant(
+        db,
+        settings,
+        tenant_id_param=tenant_id,
+        to_number=To,
+        forwarded_from=ForwardedFrom,
+        from_number=From,
+        direction=Direction,
+    )
     if tenant is None:
         fallback_xml = (
             '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -198,7 +214,13 @@ async def twilio_incoming_webhook(
         recipient=To or tenant["phone_number"],
         status="answered",
         summary=f"Inbound call from {From} ({CallSid}) routed to {tenant['name']}",
-        payload={"from": From, "to": To, "forwarded_from": ForwardedFrom, "call_sid": CallSid},
+        payload={
+            "from": From,
+            "to": To,
+            "forwarded_from": ForwardedFrom,
+            "direction": Direction,
+            "call_sid": CallSid,
+        },
     )
     twiml = build_twiml_greeting(tenant, integration)
     return Response(content=twiml, media_type="application/xml")
@@ -212,6 +234,7 @@ async def twilio_gather_webhook(
     From: str = Form(default=""),
     To: str = Form(default=""),
     ForwardedFrom: str = Form(default=""),
+    Direction: str = Form(default="inbound"),
     tenant_id: str | None = Query(default=None),
     db: Database = Depends(get_db),
     settings: Settings = Depends(get_settings),
@@ -223,6 +246,8 @@ async def twilio_gather_webhook(
         tenant_id_param=tenant_id,
         to_number=To,
         forwarded_from=ForwardedFrom,
+        from_number=From,
+        direction=Direction,
     )
     if tenant is None:
         fallback_xml = (
@@ -231,6 +256,7 @@ async def twilio_gather_webhook(
         )
         return Response(content=fallback_xml, media_type="application/xml", status_code=404)
 
+    caller_phone = To if Direction.startswith("outbound") else From
     integration = db.get_tenant_integration(tenant["id"])
     spoken_input = SpeechResult.strip()
     is_en = tenant.get("language") == "en"
@@ -254,8 +280,8 @@ async def twilio_gather_webhook(
             channel="pstn_transfer",
             recipient=transfer_number,
             status="transferring",
-            summary=f"Transferring caller {From or 'unknown'} ({CallSid}) to {transfer_number}",
-            payload={"from": From, "call_sid": CallSid, "utterance": spoken_input},
+            summary=f"Transferring caller {caller_phone or 'unknown'} ({CallSid}) to {transfer_number}",
+            payload={"from": caller_phone, "direction": Direction, "call_sid": CallSid, "utterance": spoken_input},
         )
         transfer_msg = (
             "Of course, I am connecting you to a team member now."
@@ -286,7 +312,7 @@ async def twilio_gather_webhook(
             tts_mode="none",
             text_input=spoken_input,
             history=history,
-            caller_phone=From,
+            caller_phone=caller_phone,
         )
         reply_text = turn.reply
     except Exception:

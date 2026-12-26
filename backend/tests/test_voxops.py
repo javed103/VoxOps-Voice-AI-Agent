@@ -460,3 +460,36 @@ async def test_send_twilio_sms_live_rest_call() -> None:
         "To": "+4917677880390",
         "Body": "Ihr Termin ist bestätigt.",
     }
+
+
+def test_twilio_outbound_try_it_out_call_routing(client: TestClient) -> None:
+    # Simulate Twilio One Console "Try out Voice -> Start a call -> Custom"
+    incoming = client.post(
+        "/api/telephony/twilio/incoming?tenant_id=praxis-dr-weber",
+        data={
+            "To": "+4917677880390",
+            "From": "+4915888623971",
+            "Direction": "outbound-api",
+            "CallSid": "CA-OUTBOUND-1",
+        },
+    )
+    assert incoming.status_code == 200
+    assert "Hausarztpraxis Dr. Weber" in incoming.text
+    assert "<Gather" in incoming.text
+    assert "tenant_id=praxis-dr-weber" in incoming.text
+
+    # Also resolve outbound call via From DID when tenant_id query param is omitted
+    client.patch("/api/tenants/praxis-dr-weber/phone", json={"phone_number": "+4915888623971"})
+    gather = client.post(
+        "/api/telephony/twilio/gather",
+        data={
+            "To": "+4917677880390",
+            "From": "+4915888623971",
+            "Direction": "outbound-api",
+            "CallSid": "CA-OUTBOUND-1",
+            "SpeechResult": "Welche Termine sind morgen frei?",
+        },
+    )
+    assert gather.status_code == 200
+    assert "application/xml" in gather.headers.get("content-type", "")
+    assert "<Gather" in gather.text
