@@ -3,26 +3,37 @@ import {
   CheckCircle2,
   Database,
   FlaskConical,
+  PhoneCall,
   PhoneIncoming,
   Play,
   Wrench,
   XCircle,
 } from "lucide-react";
 import { runVoiceEvals } from "../api";
-import type { OpsStateResponse, ToolExecutionRecord, VoiceEvalSummary } from "../types";
+import type {
+  OpsStateResponse,
+  TenantInfo,
+  ToolExecutionRecord,
+  VoiceEvalSummary,
+} from "../types";
+import TelephonyConnectorsTab from "./TelephonyConnectorsTab";
 
 interface OpsAndEvalsPanelProps {
   opsState: OpsStateResponse | null;
+  allTenants: TenantInfo[];
   liveTools: ToolExecutionRecord[];
   onRefreshOps: () => void;
+  onSelectTenant: (tenantId: string) => void;
 }
 
 export default function OpsAndEvalsPanel({
   opsState,
+  allTenants,
   liveTools,
   onRefreshOps,
+  onSelectTenant,
 }: OpsAndEvalsPanelProps) {
-  const [tab, setTab] = useState<"db" | "callbacks" | "tools" | "evals">("db");
+  const [tab, setTab] = useState<"db" | "callbacks" | "telephony" | "tools" | "evals">("db");
   const [evalSummary, setEvalSummary] = useState<VoiceEvalSummary | null>(null);
   const [useLiveLlm, setUseLiveLlm] = useState(false);
   const [runningEval, setRunningEval] = useState(false);
@@ -69,6 +80,18 @@ export default function OpsAndEvalsPanel({
         >
           <PhoneIncoming className="h-3.5 w-3.5" />
           Callbacks ({opsState?.callbacks.length ?? 0})
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab("telephony")}
+          className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition ${
+            tab === "telephony"
+              ? "bg-indigo-600 text-white"
+              : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+          }`}
+        >
+          <PhoneCall className="h-3.5 w-3.5" />
+          Telephony
         </button>
         <button
           type="button"
@@ -252,6 +275,20 @@ export default function OpsAndEvalsPanel({
               ))
             )}
           </div>
+        )}
+
+        {tab === "telephony" && (
+          <TelephonyConnectorsTab
+            activeTenant={opsState?.tenant ?? null}
+            allTenants={allTenants}
+            onSimulatedCall={(matchedId) => {
+              if (opsState?.tenant?.id !== matchedId) {
+                onSelectTenant(matchedId);
+              } else {
+                onRefreshOps();
+              }
+            }}
+          />
         )}
 
         {tab === "tools" && (

@@ -161,3 +161,34 @@ export interface VoiceEvalSummary {
     reason: string;
   }>;
 }
+
+export interface TenantIntegration {
+  tenant_id: string;
+  telephony_provider: "twilio" | "sipgate";
+  calendar_provider: "internal" | "google_calendar" | "outlook" | "calcom" | "webhook";
+  calendar_webhook_url: string;
+  calendar_id: string;
+  sms_confirmations: boolean;
+  email_confirmations: boolean;
+  fallback_transfer_number: string;
+  dsgvo_disclosure: string;
+  updated_at: string;
+}
+
+export interface NotificationEvent {
+  id: string;
+  tenant_id: string;
+  channel: string;
+  recipient: string;
+  status: string;
+  summary: string;
+  payload: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface SimulatedCallResponse {
+  matched_tenant: TenantInfo;
+  twiml_preview: string;
+  voice_turn: VoiceTurn;
+  notifications: NotificationEvent[];
+}

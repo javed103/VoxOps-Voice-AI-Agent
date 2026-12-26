@@ -260,3 +260,69 @@ def test_multitenant_10_case_voice_eval_passes(client: TestClient) -> None:
     assert summary["total_cases"] == 10
     assert summary["passed_cases"] == 10
     assert summary["pass_rate"] == 1.0
+
+
+def test_twilio_incoming_webhook_returns_twiml_xml(client: TestClient) -> None:
+    resp = client.post(
+        "/api/telephony/twilio/incoming",
+        data={"To": "+49 241 900100", "From": "+49 176 5550001", "CallSid": "CA12345"},
+    )
+    assert resp.status_code == 200
+    assert "application/xml" in resp.headers.get("content-type", "")
+    assert "<Response>" in resp.text
+    assert "Hausarztpraxis Dr. Weber" in resp.text
+    assert "digitalen Telefonassistenten" in resp.text
+
+    not_found = client.post(
+        "/api/telephony/twilio/incoming",
+        data={"To": "+49 999 000000"},
+    )
+    assert not_found.status_code == 404
+
+
+def test_simulate_inbound_call_and_post_turn_dispatch(client: TestClient) -> None:
+    resp = client.post(
+        "/api/telephony/simulate-call",
+        json={
+            "to_number": "+49241900100",
+            "from_number": "+49 176 88990011",
+            "utterance": "Ich möchte morgen um 10:30 AM einen Termin für Julia Weber buchen, GKV, Neupatient, Tel 0176 88990011",
+            "tts_mode": "none",
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["matched_tenant"]["id"] == "praxis-dr-weber"
+    assert "<Gather" in data["twiml_preview"]
+    assert data["voice_turn"]["tool_calls"][0]["name"] == "book_appointment"
+    channels = {n["channel"] for n in data["notifications"]}
+    assert "pstn_inbound" in channels
+    assert "calendar_sync" in channels
+    assert "sms" in channels
+
+
+def test_tenant_integrations_get_and_update(client: TestClient) -> None:
+    get_res = client.get("/api/tenants/praxis-dr-weber/integrations")
+    assert get_res.status_code == 200
+    assert get_res.json()["telephony_provider"] == "twilio"
+
+    put_res = client.put(
+        "/api/tenants/praxis-dr-weber/integrations",
+        json={
+            "telephony_provider": "sipgate",
+            "calendar_provider": "calcom",
+            "calendar_webhook_url": "https://example.de/cal-hook",
+            "calendar_id": "dr-weber-main",
+            "sms_confirmations": False,
+            "email_confirmations": True,
+            "fallback_transfer_number": "+49 241 900188",
+            "dsgvo_disclosure": "DSGVO Hinweis Praxis Dr. Weber.",
+        },
+    )
+    assert put_res.status_code == 200
+    updated = put_res.json()
+    assert updated["telephony_provider"] == "sipgate"
+    assert updated["calendar_provider"] == "calcom"
+    assert updated["calendar_id"] == "dr-weber-main"
+    assert updated["sms_confirmations"] is False
+    assert updated["fallback_transfer_number"] == "+49 241 900188"

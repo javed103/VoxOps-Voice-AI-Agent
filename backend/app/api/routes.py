@@ -12,6 +12,7 @@ from fastapi import (
     Form,
     HTTPException,
     Query,
+    Response,
     UploadFile,
     WebSocket,
     WebSocketDisconnect,
@@ -24,7 +25,12 @@ from app.dependencies import get_db, get_ws_db
 from app.models.schemas import (
     ConversationTurn,
     HealthResponse,
+    NotificationEventOut,
+    SimulatedCallRequest,
+    SimulatedCallResponse,
     TenantCreateRequest,
+    TenantIntegrationOut,
+    TenantIntegrationUpdate,
     TenantOut,
     VoiceEvalCaseResult,
     VoiceEvalSummary,
@@ -33,6 +39,7 @@ from app.models.schemas import (
 )
 from app.voice.pipeline import run_voice_turn
 from app.voice.providers import VoiceProviderError, resolve_voice_provider
+from app.voice.telephony import build_twiml_greeting
 
 router = APIRouter()
 
@@ -84,6 +91,121 @@ async def create_tenant(
         custom_instructions=payload.custom_instructions,
     )
     return TenantOut(**created)
+
+
+@router.get("/api/tenants/{tenant_id}/integrations", response_model=TenantIntegrationOut)
+async def get_tenant_integrations(
+    tenant_id: str,
+    db: Database = Depends(get_db),
+) -> TenantIntegrationOut:
+    """Return telephony, calendar sync, SMS, and DSGVO settings for a customer tenant."""
+    if db.get_tenant(tenant_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tenant not found.")
+    return TenantIntegrationOut(**db.get_tenant_integration(tenant_id))
+
+
+@router.put("/api/tenants/{tenant_id}/integrations", response_model=TenantIntegrationOut)
+async def update_tenant_integrations(
+    tenant_id: str,
+    payload: TenantIntegrationUpdate,
+    db: Database = Depends(get_db),
+) -> TenantIntegrationOut:
+    """Update telephony, calendar sync, SMS, and DSGVO settings for a customer tenant."""
+    if db.get_tenant(tenant_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tenant not found.")
+    updated = db.upsert_tenant_integration(tenant_id, payload.model_dump())
+    return TenantIntegrationOut(**updated)
+
+
+@router.get("/api/tenants/{tenant_id}/notifications", response_model=list[NotificationEventOut])
+async def list_tenant_notifications(
+    tenant_id: str,
+    limit: int = Query(default=25, ge=1, le=100),
+    db: Database = Depends(get_db),
+) -> list[NotificationEventOut]:
+    """List recent inbound calls, calendar syncs, SMS confirmations, and staff emails."""
+    if db.get_tenant(tenant_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tenant not found.")
+    return [NotificationEventOut(**evt) for evt in db.list_notifications(tenant_id, limit=limit)]
+
+
+@router.post("/api/telephony/twilio/incoming")
+async def twilio_incoming_webhook(
+    To: str = Form(...),
+    From: str = Form(default="unknown"),
+    CallSid: str = Form(default="CA-SIM"),
+    db: Database = Depends(get_db),
+) -> Response:
+    """Twilio-compatible inbound Voice webhook routing German +49 DID numbers to tenant_id."""
+    tenant = db.get_tenant_by_phone(To)
+    if tenant is None:
+        fallback_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            "<Response><Say language=\"de-DE\">Diese Rufnummer ist keinem VoxOps Konto zugeordnet.</Say></Response>"
+        )
+        return Response(content=fallback_xml, media_type="application/xml", status_code=404)
+
+    integration = db.get_tenant_integration(tenant["id"])
+    db.record_notification(
+        tenant_id=tenant["id"],
+        channel="pstn_inbound",
+        recipient=To,
+        status="answered",
+        summary=f"Inbound call from {From} ({CallSid}) routed to {tenant['name']}",
+        payload={"from": From, "to": To, "call_sid": CallSid},
+    )
+    twiml = build_twiml_greeting(tenant, integration)
+    return Response(content=twiml, media_type="application/xml")
+
+
+@router.post("/api/telephony/simulate-call", response_model=SimulatedCallResponse)
+async def simulate_inbound_call(
+    payload: SimulatedCallRequest,
+    db: Database = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> SimulatedCallResponse:
+    """Simulate a real Twilio/Sipgate inbound phone call routed by German DID number."""
+    tenant = db.get_tenant_by_phone(payload.to_number)
+    if tenant is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"No customer tenant is assigned to phone number '{payload.to_number}'.",
+        )
+
+    integration = db.get_tenant_integration(tenant["id"])
+    db.record_notification(
+        tenant_id=tenant["id"],
+        channel="pstn_inbound",
+        recipient=payload.to_number,
+        status="answered_simulated",
+        summary=f"Simulated call from {payload.from_number} → {tenant['id']}",
+        payload={"from": payload.from_number, "to": payload.to_number},
+    )
+    twiml_preview = build_twiml_greeting(tenant, integration)
+
+    try:
+        turn = await run_voice_turn(
+            db=db,
+            settings=settings,
+            session_id=f"pstn-{tenant['id']}",
+            tenant_id=tenant["id"],
+            voice=settings.tts_voice,
+            tts_mode=payload.tts_mode,
+            text_input=payload.utterance,
+        )
+    except VoiceProviderError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+    notifications = [
+        NotificationEventOut(**evt) for evt in db.list_notifications(tenant["id"], limit=15)
+    ]
+    refreshed_tenant = db.get_tenant(tenant["id"]) or tenant
+    return SimulatedCallResponse(
+        matched_tenant=TenantOut(**refreshed_tenant),
+        twiml_preview=twiml_preview,
+        voice_turn=turn,
+        notifications=notifications,
+    )
 
 
 @router.post("/api/voice/turn", response_model=VoiceTurnResponse)

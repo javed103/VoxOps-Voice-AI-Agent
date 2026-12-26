@@ -1,8 +1,11 @@
 import type {
   HealthResponse,
+  NotificationEvent,
   OpsStateResponse,
+  SimulatedCallResponse,
   TenantIndustry,
   TenantInfo,
+  TenantIntegration,
   TenantLanguage,
   TtsMode,
   VoiceEvalSummary,
@@ -77,4 +80,44 @@ export async function runVoiceEvals(useLiveLlm: boolean): Promise<VoiceEvalSumma
   });
   if (!resp.ok) throw new Error(await parseError(resp));
   return (await resp.json()) as VoiceEvalSummary;
+}
+
+export async function fetchIntegrations(tenantId: string): Promise<TenantIntegration> {
+  const resp = await fetch(`/api/tenants/${encodeURIComponent(tenantId)}/integrations`);
+  if (!resp.ok) throw new Error(await parseError(resp));
+  return (await resp.json()) as TenantIntegration;
+}
+
+export async function updateIntegrations(
+  tenantId: string,
+  payload: Omit<TenantIntegration, "tenant_id" | "updated_at">,
+): Promise<TenantIntegration> {
+  const resp = await fetch(`/api/tenants/${encodeURIComponent(tenantId)}/integrations`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await parseError(resp));
+  return (await resp.json()) as TenantIntegration;
+}
+
+export async function fetchNotifications(tenantId: string): Promise<NotificationEvent[]> {
+  const resp = await fetch(`/api/tenants/${encodeURIComponent(tenantId)}/notifications?limit=25`);
+  if (!resp.ok) throw new Error(await parseError(resp));
+  return (await resp.json()) as NotificationEvent[];
+}
+
+export async function simulateInboundCall(payload: {
+  to_number: string;
+  from_number: string;
+  utterance: string;
+  tts_mode?: TtsMode;
+}): Promise<SimulatedCallResponse> {
+  const resp = await fetch("/api/telephony/simulate-call", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await parseError(resp));
+  return (await resp.json()) as SimulatedCallResponse;
 }

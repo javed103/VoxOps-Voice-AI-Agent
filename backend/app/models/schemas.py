@@ -141,3 +141,62 @@ class VoiceEvalSummary(BaseModel):
     pass_rate: float
     avg_total_ms: float
     results: list[VoiceEvalCaseResult]
+
+
+class TenantIntegrationOut(BaseModel):
+    """Per-tenant telephony, calendar sync, SMS, and DSGVO disclosure configuration."""
+
+    tenant_id: str
+    telephony_provider: Literal["twilio", "sipgate"] = "twilio"
+    calendar_provider: Literal["internal", "google_calendar", "outlook", "calcom", "webhook"] = "google_calendar"
+    calendar_webhook_url: str = ""
+    calendar_id: str = "primary"
+    sms_confirmations: bool = True
+    email_confirmations: bool = True
+    fallback_transfer_number: str = ""
+    dsgvo_disclosure: str = ""
+    updated_at: str
+
+
+class TenantIntegrationUpdate(BaseModel):
+    """Payload for PUT /api/tenants/{tenant_id}/integrations."""
+
+    telephony_provider: Literal["twilio", "sipgate"] = "twilio"
+    calendar_provider: Literal["internal", "google_calendar", "outlook", "calcom", "webhook"] = "google_calendar"
+    calendar_webhook_url: str = Field(default="", max_length=300)
+    calendar_id: str = Field(default="primary", max_length=120)
+    sms_confirmations: bool = True
+    email_confirmations: bool = True
+    fallback_transfer_number: str = Field(default="", max_length=40)
+    dsgvo_disclosure: str = Field(default="", max_length=300)
+
+
+class NotificationEventOut(BaseModel):
+    """Logged outbound SMS, email, calendar sync, or inbound PSTN call event."""
+
+    id: str
+    tenant_id: str
+    channel: str
+    recipient: str
+    status: str
+    summary: str
+    payload: dict[str, Any] = Field(default_factory=dict)
+    created_at: str
+
+
+class SimulatedCallRequest(BaseModel):
+    """Payload for POST /api/telephony/simulate-call."""
+
+    to_number: str = Field(..., min_length=4, max_length=40)
+    from_number: str = Field(default="+49 176 88990011", max_length=40)
+    utterance: str = Field(..., min_length=2, max_length=2000)
+    tts_mode: Literal["auto", "browser", "none"] = "none"
+
+
+class SimulatedCallResponse(BaseModel):
+    """Result of a simulated inbound Twilio/Sipgate PSTN call routed by DID."""
+
+    matched_tenant: TenantOut
+    twiml_preview: str
+    voice_turn: VoiceTurnResponse
+    notifications: list[NotificationEventOut] = Field(default_factory=list)

@@ -186,6 +186,11 @@ def slugify_tenant_id(name: str) -> str:
     return slug[:40] or f"tenant-{uuid.uuid4().hex[:6]}"
 
 
+def normalize_phone(phone: str) -> str:
+    """Normalize phone numbers for reliable DID-to-tenant lookup."""
+    return re.sub(r"[^0-9+]", "", phone.strip())
+
+
 class Database:
     """Multi-tenant SQLite WAL-mode database backing VoxOps."""
 
@@ -298,6 +303,30 @@ class Database:
                     total_ms INTEGER NOT NULL DEFAULT 0,
                     tts_engine TEXT NOT NULL,
                     interrupted INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS tenant_integrations (
+                    tenant_id TEXT PRIMARY KEY,
+                    telephony_provider TEXT NOT NULL DEFAULT 'twilio',
+                    calendar_provider TEXT NOT NULL DEFAULT 'google_calendar',
+                    calendar_webhook_url TEXT NOT NULL DEFAULT '',
+                    calendar_id TEXT NOT NULL DEFAULT 'primary',
+                    sms_confirmations INTEGER NOT NULL DEFAULT 1,
+                    email_confirmations INTEGER NOT NULL DEFAULT 1,
+                    fallback_transfer_number TEXT NOT NULL DEFAULT '',
+                    dsgvo_disclosure TEXT NOT NULL DEFAULT 'Hinweis: Sie sprechen mit dem digitalen Telefonassistenten.',
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS notification_events (
+                    id TEXT PRIMARY KEY,
+                    tenant_id TEXT NOT NULL,
+                    channel TEXT NOT NULL,
+                    recipient TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    payload_json TEXT NOT NULL DEFAULT '{}',
                     created_at TEXT NOT NULL
                 );
                 """
@@ -540,6 +569,141 @@ class Database:
         with self._lock:
             row = self._conn.execute("SELECT * FROM tenants WHERE id = ?", (tenant_id,)).fetchone()
             return self._decode_tenant(row) if row else None
+
+    def get_tenant_by_phone(self, phone_number: str) -> dict[str, Any] | None:
+        """Resolve an inbound German/EU phone number (DID) to its owning tenant."""
+        target = normalize_phone(phone_number)
+        if not target:
+            return None
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM tenants").fetchall()
+            for row in rows:
+                if normalize_phone(str(row["phone_number"])) == target:
+                    return self._decode_tenant(row)
+        return None
+
+    # ------------------------------------------------------------------
+    # Per-Tenant Integrations & Outbound Notification Log
+    # ------------------------------------------------------------------
+    def _default_integration(self, tenant_id: str) -> dict[str, Any]:
+        tenant = self.get_tenant(tenant_id)
+        is_en = bool(tenant and tenant.get("language") == "en")
+        fallback_num = "+49 241 900199" if tenant_id == "praxis-dr-weber" else (
+            "+49 241 900299" if tenant_id == "rheintech-agency" else ""
+        )
+        return {
+            "tenant_id": tenant_id,
+            "telephony_provider": "twilio",
+            "calendar_provider": "google_calendar" if tenant and tenant.get("industry") != "ops_support" else "internal",
+            "calendar_webhook_url": "",
+            "calendar_id": "primary",
+            "sms_confirmations": True,
+            "email_confirmations": True,
+            "fallback_transfer_number": fallback_num,
+            "dsgvo_disclosure": (
+                "Notice: You are speaking with our automated AI phone assistant."
+                if is_en
+                else "Hinweis: Sie sprechen mit unserem digitalen Telefonassistenten."
+            ),
+            "updated_at": utc_now_iso(),
+        }
+
+    def get_tenant_integration(self, tenant_id: str) -> dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM tenant_integrations WHERE tenant_id = ?", (tenant_id,)
+            ).fetchone()
+            if row:
+                item = dict(row)
+                item["sms_confirmations"] = bool(item["sms_confirmations"])
+                item["email_confirmations"] = bool(item["email_confirmations"])
+                return item
+        defaults = self._default_integration(tenant_id)
+        return self.upsert_tenant_integration(tenant_id, defaults)
+
+    def upsert_tenant_integration(self, tenant_id: str, data: dict[str, Any]) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO tenant_integrations (
+                    tenant_id, telephony_provider, calendar_provider, calendar_webhook_url,
+                    calendar_id, sms_confirmations, email_confirmations,
+                    fallback_transfer_number, dsgvo_disclosure, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(tenant_id) DO UPDATE SET
+                    telephony_provider = excluded.telephony_provider,
+                    calendar_provider = excluded.calendar_provider,
+                    calendar_webhook_url = excluded.calendar_webhook_url,
+                    calendar_id = excluded.calendar_id,
+                    sms_confirmations = excluded.sms_confirmations,
+                    email_confirmations = excluded.email_confirmations,
+                    fallback_transfer_number = excluded.fallback_transfer_number,
+                    dsgvo_disclosure = excluded.dsgvo_disclosure,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    tenant_id,
+                    str(data.get("telephony_provider") or "twilio"),
+                    str(data.get("calendar_provider") or "google_calendar"),
+                    str(data.get("calendar_webhook_url") or "").strip(),
+                    str(data.get("calendar_id") or "primary").strip(),
+                    1 if data.get("sms_confirmations", True) else 0,
+                    1 if data.get("email_confirmations", True) else 0,
+                    str(data.get("fallback_transfer_number") or "").strip(),
+                    str(data.get("dsgvo_disclosure") or "").strip(),
+                    now,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM tenant_integrations WHERE tenant_id = ?", (tenant_id,)
+            ).fetchone()
+        item = dict(row)  # type: ignore[arg-type]
+        item["sms_confirmations"] = bool(item["sms_confirmations"])
+        item["email_confirmations"] = bool(item["email_confirmations"])
+        return item
+
+    def record_notification(
+        self,
+        tenant_id: str,
+        channel: str,
+        recipient: str,
+        status: str,
+        summary: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        evt_id = f"ntf_{uuid.uuid4().hex[:8]}"
+        now = utc_now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO notification_events (
+                    id, tenant_id, channel, recipient, status, summary, payload_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (evt_id, tenant_id, channel, recipient, status, summary, json.dumps(payload or {}), now),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM notification_events WHERE id = ?", (evt_id,)
+            ).fetchone()
+        item = dict(row)  # type: ignore[arg-type]
+        item["payload"] = json.loads(item["payload_json"])
+        return item
+
+    def list_notifications(self, tenant_id: str, limit: int = 25) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM notification_events WHERE tenant_id = ? ORDER BY created_at DESC LIMIT ?",
+                (tenant_id, limit),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item["payload"] = json.loads(item["payload_json"])
+            out.append(item)
+        return out
 
     def create_tenant(
         self,

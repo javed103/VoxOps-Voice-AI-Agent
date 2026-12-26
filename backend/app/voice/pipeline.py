@@ -16,6 +16,7 @@ from app.models.schemas import (
     VoiceTurnResponse,
 )
 from app.voice.providers import resolve_voice_provider
+from app.voice.telephony import dispatch_post_turn_events
 from app.voice.tools import execute_tool, get_tools_schema
 
 StageEmitter = Callable[[dict[str, Any]], Awaitable[None]]
@@ -180,6 +181,8 @@ async def run_voice_turn(
                     "content": json.dumps(result_dict),
                 }
             )
+
+        dispatch_post_turn_events(db=db, tenant=tenant, tool_calls=tool_records)
 
         second_llm = await provider.chat_with_tools(messages=messages, tools=None)
         llm_ms += second_llm.latency_ms

@@ -187,8 +187,10 @@ export default function App() {
           <LatencyWaterfall latestTurn={latestTurn} metrics={opsState?.metrics ?? null} />
           <OpsAndEvalsPanel
             opsState={opsState}
+            allTenants={tenants}
             liveTools={liveTools}
             onRefreshOps={() => void loadOpsForTenant(activeTenantId)}
+            onSelectTenant={handleSelectTenant}
           />
         </aside>
       </div>
