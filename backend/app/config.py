@@ -41,6 +41,14 @@ class Settings(BaseSettings):
     twilio_sms_from: str = ""
     twilio_default_tenant_id: str = ""
 
+    # Optional SMTP confirmation email settings (e.g., Gmail App Password)
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_from_email: str = ""
+    smtp_use_tls: bool = True
+
     database_path: str = DEFAULT_DB_PATH
     auto_seed: bool = True
     cors_origins: str = "http://localhost:5173,http://localhost:5174"
@@ -63,6 +71,15 @@ class Settings(BaseSettings):
             self.twilio_account_sid.strip()
             and self.twilio_auth_token.strip()
             and self.twilio_sms_from.strip()
+        )
+
+    @property
+    def smtp_configured(self) -> bool:
+        """Return True when real SMTP confirmation email credentials are configured."""
+        return bool(
+            self.smtp_host.strip()
+            and self.smtp_username.strip()
+            and self.smtp_password.strip()
         )
 
 

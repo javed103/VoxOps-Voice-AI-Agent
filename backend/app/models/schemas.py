@@ -116,6 +116,7 @@ class HealthResponse(BaseModel):
     total_turns: int = 0
     total_tenants: int = 0
     twilio_sms_configured: bool = False
+    smtp_configured: bool = False
 
 
 class VoiceEvalCaseResult(BaseModel):
@@ -154,6 +155,7 @@ class TenantIntegrationOut(BaseModel):
     calendar_id: str = "primary"
     sms_confirmations: bool = True
     email_confirmations: bool = True
+    notification_email: str = ""
     fallback_transfer_number: str = ""
     dsgvo_disclosure: str = ""
     updated_at: str
@@ -168,6 +170,7 @@ class TenantIntegrationUpdate(BaseModel):
     calendar_id: str = Field(default="primary", max_length=120)
     sms_confirmations: bool = True
     email_confirmations: bool = True
+    notification_email: str = Field(default="", max_length=160)
     fallback_transfer_number: str = Field(default="", max_length=40)
     dsgvo_disclosure: str = Field(default="", max_length=300)
 

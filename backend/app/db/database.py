@@ -330,6 +330,7 @@ class Database:
                     calendar_id TEXT NOT NULL DEFAULT 'primary',
                     sms_confirmations INTEGER NOT NULL DEFAULT 1,
                     email_confirmations INTEGER NOT NULL DEFAULT 1,
+                    notification_email TEXT NOT NULL DEFAULT '',
                     fallback_transfer_number TEXT NOT NULL DEFAULT '',
                     dsgvo_disclosure TEXT NOT NULL DEFAULT 'Hinweis: Sie sprechen mit dem digitalen Telefonassistenten.',
                     updated_at TEXT NOT NULL
@@ -357,6 +358,7 @@ class Database:
             self._ensure_column("appointments", "updated_at", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column("support_tickets", "tenant_id", "TEXT NOT NULL DEFAULT 'acme-ops'")
             self._ensure_column("voice_turns", "tenant_id", "TEXT NOT NULL DEFAULT 'acme-ops'")
+            self._ensure_column("tenant_integrations", "notification_email", "TEXT NOT NULL DEFAULT ''")
             self._conn.commit()
 
     def seed_demo_data(self, force: bool = False) -> None:
@@ -665,6 +667,7 @@ class Database:
             "calendar_id": "primary",
             "sms_confirmations": True,
             "email_confirmations": True,
+            "notification_email": f"reception@{tenant_id}.de",
             "fallback_transfer_number": fallback_num,
             "dsgvo_disclosure": (
                 "Notice: You are speaking with our automated AI phone assistant."
@@ -683,20 +686,23 @@ class Database:
                 item = dict(row)
                 item["sms_confirmations"] = bool(item["sms_confirmations"])
                 item["email_confirmations"] = bool(item["email_confirmations"])
+                if not str(item.get("notification_email") or "").strip():
+                    item["notification_email"] = f"reception@{tenant_id}.de"
                 return item
         defaults = self._default_integration(tenant_id)
         return self.upsert_tenant_integration(tenant_id, defaults)
 
     def upsert_tenant_integration(self, tenant_id: str, data: dict[str, Any]) -> dict[str, Any]:
         now = utc_now_iso()
+        notif_email = str(data.get("notification_email") or "").strip() or f"reception@{tenant_id}.de"
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO tenant_integrations (
                     tenant_id, telephony_provider, calendar_provider, calendar_webhook_url,
-                    calendar_id, sms_confirmations, email_confirmations,
+                    calendar_id, sms_confirmations, email_confirmations, notification_email,
                     fallback_transfer_number, dsgvo_disclosure, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(tenant_id) DO UPDATE SET
                     telephony_provider = excluded.telephony_provider,
                     calendar_provider = excluded.calendar_provider,
@@ -704,6 +710,7 @@ class Database:
                     calendar_id = excluded.calendar_id,
                     sms_confirmations = excluded.sms_confirmations,
                     email_confirmations = excluded.email_confirmations,
+                    notification_email = excluded.notification_email,
                     fallback_transfer_number = excluded.fallback_transfer_number,
                     dsgvo_disclosure = excluded.dsgvo_disclosure,
                     updated_at = excluded.updated_at
@@ -716,6 +723,7 @@ class Database:
                     str(data.get("calendar_id") or "primary").strip(),
                     1 if data.get("sms_confirmations", True) else 0,
                     1 if data.get("email_confirmations", True) else 0,
+                    notif_email,
                     str(data.get("fallback_transfer_number") or "").strip(),
                     str(data.get("dsgvo_disclosure") or "").strip(),
                     now,

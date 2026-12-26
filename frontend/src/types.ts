@@ -69,6 +69,7 @@ export interface HealthResponse {
   total_turns: number;
   total_tenants: number;
   twilio_sms_configured?: boolean;
+  smtp_configured?: boolean;
 }
 
 export interface OrderRecord {
@@ -171,6 +172,7 @@ export interface TenantIntegration {
   calendar_id: string;
   sms_confirmations: boolean;
   email_confirmations: boolean;
+  notification_email: string;
   fallback_transfer_number: string;
   dsgvo_disclosure: string;
   updated_at: string;

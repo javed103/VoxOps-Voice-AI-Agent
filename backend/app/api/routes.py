@@ -42,9 +42,11 @@ from app.models.schemas import (
 from app.voice.pipeline import run_voice_turn
 from app.voice.providers import VoiceProviderError, resolve_voice_provider
 from app.voice.telephony import (
+    build_confirmation_email,
     build_twiml_gather_reply,
     build_twiml_greeting,
     detect_call_intent,
+    send_smtp_email,
 )
 
 router = APIRouter()
@@ -83,6 +85,7 @@ async def get_health(
         total_turns=db.get_total_turns(),
         total_tenants=len(tenants),
         twilio_sms_configured=settings.twilio_sms_configured,
+        smtp_configured=settings.smtp_configured,
     )
 
 
@@ -133,6 +136,44 @@ async def update_tenant_integrations(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tenant not found.")
     updated = db.upsert_tenant_integration(tenant_id, payload.model_dump())
     return TenantIntegrationOut(**updated)
+
+
+@router.post("/api/tenants/{tenant_id}/test-email", response_model=NotificationEventOut)
+async def send_tenant_test_email(
+    tenant_id: str,
+    db: Database = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> NotificationEventOut:
+    """Send a sample booking confirmation email to the tenant's configured notification_email."""
+    tenant = db.get_tenant(tenant_id)
+    if tenant is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tenant not found.")
+    integration = db.get_tenant_integration(tenant_id)
+    target = str(integration.get("notification_email") or f"reception@{tenant_id}.de").strip()
+    sample_record = {
+        "id": "APT-TEST01",
+        "customer_name": "Javed Amin",
+        "phone": "+49 176 77880390",
+        "slot": "tomorrow 10:30 AM",
+        "topic": "Test appointment confirmation email",
+        "details": {
+            "insurance_type": "GKV",
+            "date_of_birth": "13.01.1995",
+            "patient_status": "Neupatient",
+        },
+        "notes": "Triggered from VoxOps Telephony tab",
+    }
+    subject, body = build_confirmation_email(tenant, "booked", sample_record, caller_phone="+49 176 77880390")
+    email_status, email_meta = await send_smtp_email(settings, target, subject, body)
+    evt = db.record_notification(
+        tenant_id=tenant_id,
+        channel="email",
+        recipient=target,
+        status=email_status,
+        summary=f"Test confirmation email → {target} ({email_status})",
+        payload={"test": True, **email_meta},
+    )
+    return NotificationEventOut(**evt)
 
 
 @router.get("/api/tenants/{tenant_id}/notifications", response_model=list[NotificationEventOut])

@@ -3,6 +3,7 @@ import { Bell, Calendar, Code, PhoneCall, Save } from "lucide-react";
 import {
   fetchIntegrations,
   fetchNotifications,
+  sendTestEmail,
   simulateInboundCall,
   updateIntegrations,
   updateTenantPhone,
@@ -45,6 +46,8 @@ export default function TelephonyConnectorsTab({
   const [livePhoneInput, setLivePhoneInput] = useState<string>(activeTenant?.phone_number || "");
   const [savingPhone, setSavingPhone] = useState(false);
   const [phoneNotice, setPhoneNotice] = useState<string | null>(null);
+  const [sendingEmail, setSendingEmail] = useState(false);
+  const [emailNotice, setEmailNotice] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     if (!activeTenant) return;
@@ -125,6 +128,7 @@ export default function TelephonyConnectorsTab({
         calendar_id: integration.calendar_id,
         sms_confirmations: integration.sms_confirmations,
         email_confirmations: integration.email_confirmations,
+        notification_email: integration.notification_email,
         fallback_transfer_number: integration.fallback_transfer_number,
         dsgvo_disclosure: integration.dsgvo_disclosure,
       });
@@ -134,6 +138,40 @@ export default function TelephonyConnectorsTab({
       setError(err instanceof Error ? err.message : "Failed to save settings.");
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSendTestEmail = async () => {
+    if (!activeTenant || !integration) return;
+    setSendingEmail(true);
+    setEmailNotice(null);
+    setError(null);
+    try {
+      const updated = await updateIntegrations(activeTenant.id, {
+        telephony_provider: integration.telephony_provider,
+        calendar_provider: integration.calendar_provider,
+        calendar_webhook_url: integration.calendar_webhook_url,
+        calendar_id: integration.calendar_id,
+        sms_confirmations: integration.sms_confirmations,
+        email_confirmations: integration.email_confirmations,
+        notification_email: integration.notification_email,
+        fallback_transfer_number: integration.fallback_transfer_number,
+        dsgvo_disclosure: integration.dsgvo_disclosure,
+      });
+      setIntegration(updated);
+      const evt = await sendTestEmail(activeTenant.id);
+      setNotifications((prev) => [evt, ...prev].slice(0, 25));
+      setEmailNotice(
+        evt.status === "sent_smtp"
+          ? `Sent real email to ${evt.recipient}`
+          : evt.status === "smtp_email_failed"
+            ? `Email failed: ${String(evt.payload.error ?? "check SMTP settings")}`
+            : `Logged simulated email (add SMTP_* to .env to send live)`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to send test email.");
+    } finally {
+      setSendingEmail(false);
     }
   };
 
@@ -339,6 +377,32 @@ export default function TelephonyConnectorsTab({
                 placeholder="+49 241 900199"
                 className="w-full rounded-lg border border-slate-800 bg-slate-900 px-2 py-1.5 font-mono text-[11px] text-slate-100"
               />
+            </div>
+          </div>
+
+          <div>
+            <div className="mb-0.5 flex items-center justify-between gap-2">
+              <label className="text-[10px] text-slate-400">Confirmation Email Address</label>
+              {emailNotice && <span className="text-[10px] text-emerald-300">{emailNotice}</span>}
+            </div>
+            <div className="flex gap-2">
+              <input
+                type="email"
+                value={integration.notification_email}
+                onChange={(e) =>
+                  setIntegration({ ...integration, notification_email: e.target.value })
+                }
+                placeholder="your.email@gmail.com"
+                className="flex-1 rounded-lg border border-slate-800 bg-slate-900 px-2 py-1.5 font-mono text-[11px] text-slate-100 focus:border-indigo-500 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => void handleSendTestEmail()}
+                disabled={sendingEmail}
+                className="shrink-0 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1.5 text-[11px] font-medium text-indigo-200 hover:bg-indigo-500/25 disabled:opacity-50"
+              >
+                {sendingEmail ? "Sending..." : "Send Test Email"}
+              </button>
             </div>
           </div>
 

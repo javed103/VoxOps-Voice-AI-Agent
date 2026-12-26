@@ -126,6 +126,14 @@ export async function updateIntegrations(
   return (await resp.json()) as TenantIntegration;
 }
 
+export async function sendTestEmail(tenantId: string): Promise<NotificationEvent> {
+  const resp = await fetch(`/api/tenants/${encodeURIComponent(tenantId)}/test-email`, {
+    method: "POST",
+  });
+  if (!resp.ok) throw new Error(await parseError(resp));
+  return (await resp.json()) as NotificationEvent;
+}
+
 export async function fetchNotifications(tenantId: string): Promise<NotificationEvent[]> {
   const resp = await fetch(`/api/tenants/${encodeURIComponent(tenantId)}/notifications?limit=25`);
   if (!resp.ok) throw new Error(await parseError(resp));

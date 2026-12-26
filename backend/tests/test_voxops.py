@@ -19,7 +19,12 @@ from app.dependencies import get_db, get_ws_db
 from app.main import app
 from app.voice.pipeline import build_tenant_system_prompt
 from app.voice.providers import GroqVoiceProvider
-from app.voice.telephony import build_twiml_gather_reply, send_twilio_sms
+from app.voice.telephony import (
+    build_confirmation_email,
+    build_twiml_gather_reply,
+    send_smtp_email,
+    send_twilio_sms,
+)
 
 
 def _make_wav_bytes() -> bytes:
@@ -575,3 +580,94 @@ def test_bilingual_instant_english_switch_twiml_and_prompt() -> None:
     assert "2 to 3 short turns" in prompt
     assert "NEVER re-ask any detail" in prompt
     assert "IMMEDIATELY call list_available_slots" in prompt
+
+
+async def test_send_smtp_email_live_and_confirmation_body() -> None:
+    tenant = {
+        "id": "praxis-dr-weber",
+        "name": "Praxis Dr. Weber",
+        "phone_number": "+49 15888 623971",
+        "business_hours": "Mo-Fr 08:00-18:00",
+    }
+    record = {
+        "id": "APT-EMAIL1",
+        "customer_name": "Javed Amin",
+        "phone": "+4917677880390",
+        "slot": "tomorrow 10:30 AM",
+        "topic": "Fever",
+        "details": {"insurance_type": "GKV", "date_of_birth": "13.01.1995", "patient_status": "Neupatient"},
+    }
+    subject, body = build_confirmation_email(tenant, "booked", record)
+    assert "APT-EMAIL1" in subject
+    assert "Javed Amin" in body
+    assert "GKV" in body
+    assert "13.01.1995" in body
+    assert "tomorrow 10:30 AM" in body
+
+    cfg = Settings(
+        _env_file=None,
+        smtp_host="smtp.gmail.com",
+        smtp_port=587,
+        smtp_username="sender@gmail.com",
+        smtp_password="app_password_1234",
+        smtp_from_email="sender@gmail.com",
+        smtp_use_tls=True,
+    )
+    called: list[str] = []
+
+    class FakeSMTP:
+        def __init__(self, host, port, timeout=10):  # type: ignore[no-untyped-def]
+            called.append(f"init:{host}:{port}")
+
+        def __enter__(self):  # type: ignore[no-untyped-def]
+            return self
+
+        def __exit__(self, *args):  # type: ignore[no-untyped-def]
+            return False
+
+        def starttls(self) -> None:
+            called.append("starttls")
+
+        def login(self, user: str, pwd: str) -> None:
+            called.append(f"login:{user}")
+
+        def send_message(self, msg) -> None:  # type: ignore[no-untyped-def]
+            called.append(f"send:{msg['To']}")
+
+    with patch("app.voice.telephony.smtplib.SMTP", FakeSMTP):
+        status_label, meta = await send_smtp_email(cfg, "javed@example.com", subject, body)
+
+    assert status_label == "sent_smtp"
+    assert meta["to"] == "javed@example.com"
+    assert called == [
+        "init:smtp.gmail.com:587",
+        "starttls",
+        "login:sender@gmail.com",
+        "send:javed@example.com",
+    ]
+
+
+def test_notification_email_setting_and_test_email_endpoint(client: TestClient) -> None:
+    put_res = client.put(
+        "/api/tenants/praxis-dr-weber/integrations",
+        json={
+            "telephony_provider": "twilio",
+            "calendar_provider": "google_calendar",
+            "calendar_webhook_url": "",
+            "calendar_id": "primary",
+            "sms_confirmations": True,
+            "email_confirmations": True,
+            "notification_email": "javed.amin@example.com",
+            "fallback_transfer_number": "+49 241 900199",
+            "dsgvo_disclosure": "Hinweis: Digitaler Assistent.",
+        },
+    )
+    assert put_res.status_code == 200
+    assert put_res.json()["notification_email"] == "javed.amin@example.com"
+
+    test_res = client.post("/api/tenants/praxis-dr-weber/test-email")
+    assert test_res.status_code == 200
+    evt = test_res.json()
+    assert evt["channel"] == "email"
+    assert evt["recipient"] == "javed.amin@example.com"
+    assert evt["status"] in ("sent_simulated", "sent_smtp")

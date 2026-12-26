@@ -44,6 +44,7 @@ TOOL_SCHEMAS_BY_NAME: dict[str, dict[str, Any]] = {
                     "date_of_birth": {"type": "string", "description": "Date of birth if provided (e.g. 12.04.1991)."},
                     "patient_status": {"type": "string", "description": "Neupatient or Bestandspatient."},
                     "company_or_role": {"type": "string", "description": "Company or client type (e.g. GmbH, Privatperson)."},
+                    "email": {"type": "string", "description": "Caller email address for booking confirmation if provided."},
                     "notes": {"type": "string", "description": "Additional intake notes."},
                 },
                 "required": ["customer_name", "slot", "topic"],
@@ -188,7 +189,7 @@ def execute_tool(
 
     elif name == "book_appointment":
         details: dict[str, Any] = {}
-        for key in ("insurance_type", "date_of_birth", "patient_status", "company_or_role"):
+        for key in ("insurance_type", "date_of_birth", "patient_status", "company_or_role", "email"):
             val = str(args.get(key) or "").strip()
             if val:
                 details[key] = val
