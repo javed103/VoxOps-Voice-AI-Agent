@@ -4,6 +4,7 @@ import {
   fetchIntegrations,
   fetchNotifications,
   sendTestEmail,
+  sendTestSms,
   simulateInboundCall,
   updateIntegrations,
   updateTenantPhone,
@@ -48,6 +49,9 @@ export default function TelephonyConnectorsTab({
   const [phoneNotice, setPhoneNotice] = useState<string | null>(null);
   const [sendingEmail, setSendingEmail] = useState(false);
   const [emailNotice, setEmailNotice] = useState<string | null>(null);
+  const [testSmsNumber, setTestSmsNumber] = useState("+4917677880390");
+  const [sendingSms, setSendingSms] = useState(false);
+  const [smsNotice, setSmsNotice] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     if (!activeTenant) return;
@@ -172,6 +176,28 @@ export default function TelephonyConnectorsTab({
       setError(err instanceof Error ? err.message : "Failed to send test email.");
     } finally {
       setSendingEmail(false);
+    }
+  };
+
+  const handleSendTestSms = async () => {
+    if (!activeTenant || testSmsNumber.trim().length < 6) return;
+    setSendingSms(true);
+    setSmsNotice(null);
+    setError(null);
+    try {
+      const evt = await sendTestSms(activeTenant.id, testSmsNumber.trim());
+      setNotifications((prev) => [evt, ...prev].slice(0, 25));
+      setSmsNotice(
+        evt.status === "sent_twilio"
+          ? `Sent real SMS to ${evt.recipient}`
+          : evt.status === "twilio_sms_failed"
+            ? `SMS failed: ${String(evt.payload.error ?? "check Twilio settings")}`
+            : `Logged simulated SMS (add TWILIO_* to .env to send live)`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to send test SMS.");
+    } finally {
+      setSendingSms(false);
     }
   };
 
@@ -402,6 +428,30 @@ export default function TelephonyConnectorsTab({
                 className="shrink-0 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1.5 text-[11px] font-medium text-indigo-200 hover:bg-indigo-500/25 disabled:opacity-50"
               >
                 {sendingEmail ? "Sending..." : "Send Test Email"}
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <div className="mb-0.5 flex items-center justify-between gap-2">
+              <label className="text-[10px] text-slate-400">Test Confirmation SMS</label>
+              {smsNotice && <span className="text-[10px] text-emerald-300">{smsNotice}</span>}
+            </div>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={testSmsNumber}
+                onChange={(e) => setTestSmsNumber(e.target.value)}
+                placeholder="+4917677880390"
+                className="flex-1 rounded-lg border border-slate-800 bg-slate-900 px-2 py-1.5 font-mono text-[11px] text-slate-100 focus:border-indigo-500 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => void handleSendTestSms()}
+                disabled={sendingSms || testSmsNumber.trim().length < 6}
+                className="shrink-0 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1.5 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+              >
+                {sendingSms ? "Sending..." : "Send Test SMS"}
               </button>
             </div>
           </div>

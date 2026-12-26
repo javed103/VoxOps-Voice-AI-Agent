@@ -210,3 +210,9 @@ class TenantPhoneUpdateRequest(BaseModel):
     """Payload for PATCH /api/tenants/{tenant_id}/phone."""
 
     phone_number: str = Field(..., min_length=4, max_length=40)
+
+
+class TestSmsRequest(BaseModel):
+    """Payload for POST /api/tenants/{tenant_id}/test-sms."""
+
+    to_number: str = Field(..., min_length=6, max_length=40)

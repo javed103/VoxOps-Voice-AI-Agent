@@ -34,6 +34,7 @@ from app.models.schemas import (
     TenantIntegrationUpdate,
     TenantOut,
     TenantPhoneUpdateRequest,
+    TestSmsRequest,
     VoiceEvalCaseResult,
     VoiceEvalSummary,
     VoiceTurnRequest,
@@ -47,6 +48,7 @@ from app.voice.telephony import (
     build_twiml_greeting,
     detect_call_intent,
     send_smtp_email,
+    send_twilio_sms,
 )
 
 router = APIRouter()
@@ -172,6 +174,35 @@ async def send_tenant_test_email(
         status=email_status,
         summary=f"Test confirmation email → {target} ({email_status})",
         payload={"test": True, **email_meta},
+    )
+    return NotificationEventOut(**evt)
+
+
+@router.post("/api/tenants/{tenant_id}/test-sms", response_model=NotificationEventOut)
+async def send_tenant_test_sms(
+    tenant_id: str,
+    payload: TestSmsRequest,
+    db: Database = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> NotificationEventOut:
+    """Send a sample booking confirmation SMS via Twilio REST API (or simulate if unconfigured)."""
+    tenant = db.get_tenant(tenant_id)
+    if tenant is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tenant not found.")
+    is_en = tenant.get("language") == "en"
+    sms_text = (
+        f"{tenant['name']}: Test appointment APT-TEST01 confirmed for tomorrow 10:30 AM."
+        if is_en
+        else f"{tenant['name']}: Test-Termin APT-TEST01 am tomorrow 10:30 AM bestätigt."
+    )
+    sms_status, sms_meta = await send_twilio_sms(settings, payload.to_number, sms_text)
+    evt = db.record_notification(
+        tenant_id=tenant_id,
+        channel="sms",
+        recipient=payload.to_number.strip(),
+        status=sms_status,
+        summary=sms_text,
+        payload={"test": True, **sms_meta},
     )
     return NotificationEventOut(**evt)
 

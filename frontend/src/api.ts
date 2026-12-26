@@ -134,6 +134,16 @@ export async function sendTestEmail(tenantId: string): Promise<NotificationEvent
   return (await resp.json()) as NotificationEvent;
 }
 
+export async function sendTestSms(tenantId: string, toNumber: string): Promise<NotificationEvent> {
+  const resp = await fetch(`/api/tenants/${encodeURIComponent(tenantId)}/test-sms`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ to_number: toNumber }),
+  });
+  if (!resp.ok) throw new Error(await parseError(resp));
+  return (await resp.json()) as NotificationEvent;
+}
+
 export async function fetchNotifications(tenantId: string): Promise<NotificationEvent[]> {
   const resp = await fetch(`/api/tenants/${encodeURIComponent(tenantId)}/notifications?limit=25`);
   if (!resp.ok) throw new Error(await parseError(resp));

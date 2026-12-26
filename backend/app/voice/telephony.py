@@ -382,9 +382,9 @@ async def dispatch_post_turn_events(
             )
             if integration["sms_confirmations"]:
                 sms_text = (
-                    f"{tenant['name']}: Confirmed {apt_id} on {slot}."
+                    f"{tenant['name']}: Confirmed {apt_id} for {res.get('customer_name')} on {slot} ({res.get('topic')})."
                     if is_en
-                    else f"{tenant['name']}: Ihr Termin {apt_id} am {slot} ist bestätigt."
+                    else f"{tenant['name']}: Termin {apt_id} für {res.get('customer_name')} am {slot} bestätigt ({res.get('topic')})."
                 )
                 sms_status, sms_meta = await send_twilio_sms(settings, recipient, sms_text)
                 emitted.append(

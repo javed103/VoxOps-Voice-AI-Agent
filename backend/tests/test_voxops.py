@@ -671,3 +671,21 @@ def test_notification_email_setting_and_test_email_endpoint(client: TestClient) 
     assert evt["channel"] == "email"
     assert evt["recipient"] == "javed.amin@example.com"
     assert evt["status"] in ("sent_simulated", "sent_smtp")
+
+
+def test_send_test_sms_endpoint(client: TestClient) -> None:
+    res = client.post(
+        "/api/tenants/praxis-dr-weber/test-sms",
+        json={"to_number": "+4917677880390"},
+    )
+    assert res.status_code == 200
+    evt = res.json()
+    assert evt["channel"] == "sms"
+    assert evt["recipient"] == "+4917677880390"
+    assert evt["status"] in ("sent_simulated", "sent_twilio")
+
+    missing = client.post(
+        "/api/tenants/no-such-tenant/test-sms",
+        json={"to_number": "+4917677880390"},
+    )
+    assert missing.status_code == 404
