@@ -331,6 +331,69 @@ class GroqVoiceProvider(BaseVoiceProvider):
         )
 
 
+_GERMAN_TTS_HINTS = (
+    "termin",
+    "morgen",
+    "guten",
+    "bitte",
+    "praxis",
+    "storniert",
+    "verschoben",
+    "bestätigt",
+    "vielen dank",
+    "sprechstunde",
+    "rückruf",
+    "herr",
+    "frau",
+)
+
+
+def detect_german_text(text: str) -> bool:
+    """Return True if the text appears to be German based on umlauts or common keywords."""
+    lower = text.lower()
+    if any(ch in lower for ch in "äöüß"):
+        return True
+    return any(hint in lower for hint in _GERMAN_TTS_HINTS)
+
+
+async def synthesize_edge_tts(text: str, voice_hint: str = "") -> TTSResult | None:
+    """Synthesize free unlimited German/English neural speech via Microsoft Edge TTS."""
+    clean_text = text.strip()[:1000]
+    if not clean_text:
+        return None
+    is_german = detect_german_text(clean_text)
+    is_male = voice_hint.strip().lower() in ("troy", "daniel", "austin")
+    if is_german:
+        edge_voice = "de-DE-ConradNeural" if is_male else "de-DE-KatjaNeural"
+    else:
+        edge_voice = "en-US-GuyNeural" if is_male else "en-US-JennyNeural"
+
+    started = time.perf_counter()
+    try:
+        import edge_tts
+
+        communicate = edge_tts.Communicate(clean_text, edge_voice)
+        audio_chunks: list[bytes] = []
+        async for chunk in communicate.stream():
+            if chunk.get("type") == "audio":
+                data = chunk.get("data")
+                if isinstance(data, (bytes, bytearray)):
+                    audio_chunks.append(bytes(data))
+        if not audio_chunks:
+            return None
+        audio_bytes = b"".join(audio_chunks)
+        latency_ms = max(1, int((time.perf_counter() - started) * 1000))
+        return TTSResult(
+            audio_base64=base64.b64encode(audio_bytes).decode("ascii"),
+            mime_type="audio/mpeg",
+            latency_ms=latency_ms,
+            engine="edge_tts",
+            fallback_reason=None,
+        )
+    except Exception:
+        return None
+
+
 class MockVoiceProvider(BaseVoiceProvider):
     """Deterministic bilingual (DE/EN) offline Voice AI provider for CI and testing."""
 

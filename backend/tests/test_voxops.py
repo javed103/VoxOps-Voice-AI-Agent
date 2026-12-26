@@ -18,7 +18,12 @@ from app.db.database import Database
 from app.dependencies import get_db, get_ws_db
 from app.main import app
 from app.voice.pipeline import build_tenant_system_prompt
-from app.voice.providers import GroqVoiceProvider
+from app.voice.providers import (
+    GroqVoiceProvider,
+    TTSResult,
+    detect_german_text,
+    synthesize_edge_tts,
+)
 from app.voice.telephony import (
     build_confirmation_email,
     build_twiml_gather_reply,
@@ -688,4 +693,49 @@ def test_send_test_sms_endpoint(client: TestClient) -> None:
         "/api/tenants/no-such-tenant/test-sms",
         json={"to_number": "+4917677880390"},
     )
+    assert missing.status_code == 404
+
+
+async def test_edge_tts_language_selection_and_mocked_synthesis() -> None:
+    assert detect_german_text("Guten Tag, Ihr Termin ist morgen bestätigt.") is True
+    assert detect_german_text("Your appointment is confirmed for tomorrow.") is False
+
+    chosen_voices: list[str] = []
+
+    class FakeCommunicate:
+        def __init__(self, text: str, voice: str) -> None:
+            chosen_voices.append(voice)
+
+        async def stream(self):  # type: ignore[no-untyped-def]
+            yield {"type": "audio", "data": b"FAKE_MP3_BYTES"}
+
+    with patch("edge_tts.Communicate", FakeCommunicate):
+        de_res = await synthesize_edge_tts("Guten Tag, Ihr Termin ist morgen.", voice_hint="diana")
+        en_res = await synthesize_edge_tts("Hello, your slot is open tomorrow.", voice_hint="troy")
+
+    assert de_res is not None
+    assert de_res.engine == "edge_tts"
+    assert de_res.mime_type == "audio/mpeg"
+    assert de_res.audio_base64 is not None
+    assert en_res is not None
+    assert chosen_voices == ["de-DE-KatjaNeural", "en-US-GuyNeural"]
+
+
+def test_tenant_greeting_audio_endpoint(client: TestClient) -> None:
+    fake_tts = TTSResult(
+        audio_base64="RkFLRV9NUDM=",
+        mime_type="audio/mpeg",
+        latency_ms=42,
+        engine="edge_tts",
+        fallback_reason=None,
+    )
+    with patch("app.api.routes.synthesize_edge_tts", new=AsyncMock(return_value=fake_tts)):
+        res = client.get("/api/tenants/praxis-dr-weber/greeting-audio")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["tenant_id"] == "praxis-dr-weber"
+    assert "Hausarztpraxis Dr. Weber" in data["text"]
+    assert data["tts_engine"] in ("edge_tts", "browser_fallback")
+
+    missing = client.get("/api/tenants/does-not-exist/greeting-audio")
     assert missing.status_code == 404

@@ -41,7 +41,7 @@ from app.models.schemas import (
     VoiceTurnResponse,
 )
 from app.voice.pipeline import run_voice_turn
-from app.voice.providers import VoiceProviderError, resolve_voice_provider
+from app.voice.providers import VoiceProviderError, resolve_voice_provider, synthesize_edge_tts
 from app.voice.telephony import (
     build_confirmation_email,
     build_twiml_gather_reply,
@@ -176,6 +176,52 @@ async def send_tenant_test_email(
         payload={"test": True, **email_meta},
     )
     return NotificationEventOut(**evt)
+
+
+_GREETING_AUDIO_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
+
+
+@router.get("/api/tenants/{tenant_id}/greeting-audio")
+async def get_tenant_greeting_audio(
+    tenant_id: str,
+    db: Database = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    """Return cached German/English neural greeting audio for the 1-tap mobile call screen."""
+    tenant = db.get_tenant(tenant_id)
+    if tenant is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tenant not found.")
+    integration = db.get_tenant_integration(tenant_id)
+    disclosure = str(integration.get("dsgvo_disclosure") or "").strip()
+    greeting = str(tenant.get("greeting") or "Guten Tag!").strip()
+    spoken = f"{disclosure} {greeting}".strip()
+
+    cache_key = (tenant_id, spoken)
+    cached = _GREETING_AUDIO_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    provider, _ = resolve_voice_provider(settings)
+    if not provider.is_mock:
+        tts_res = await synthesize_edge_tts(spoken, voice_hint="diana")
+        if tts_res and tts_res.audio_base64:
+            payload = {
+                "tenant_id": tenant_id,
+                "text": spoken,
+                "audio_base64": tts_res.audio_base64,
+                "audio_mime_type": tts_res.mime_type or "audio/mpeg",
+                "tts_engine": tts_res.engine,
+            }
+            _GREETING_AUDIO_CACHE[cache_key] = payload
+            return payload
+
+    return {
+        "tenant_id": tenant_id,
+        "text": spoken,
+        "audio_base64": None,
+        "audio_mime_type": None,
+        "tts_engine": "browser_fallback",
+    }
 
 
 @router.post("/api/tenants/{tenant_id}/test-sms", response_model=NotificationEventOut)

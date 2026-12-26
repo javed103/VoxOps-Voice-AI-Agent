@@ -150,6 +150,33 @@ export async function fetchNotifications(tenantId: string): Promise<Notification
   return (await resp.json()) as NotificationEvent[];
 }
 
+export async function fetchTenantGreetingAudio(tenantId: string): Promise<{
+  tenant_id: string;
+  text: string;
+  audio_base64: string | null;
+  audio_mime_type: string | null;
+  tts_engine: string;
+}> {
+  const resp = await fetch(`/api/tenants/${encodeURIComponent(tenantId)}/greeting-audio`);
+  if (!resp.ok) throw new Error(await parseError(resp));
+  return (await resp.json()) as {
+    tenant_id: string;
+    text: string;
+    audio_base64: string | null;
+    audio_mime_type: string | null;
+    tts_engine: string;
+  };
+}
+
+export async function sendAudioVoiceTurn(formData: FormData): Promise<VoiceTurn> {
+  const resp = await fetch("/api/voice/audio", {
+    method: "POST",
+    body: formData,
+  });
+  if (!resp.ok) throw new Error(await parseError(resp));
+  return (await resp.json()) as VoiceTurn;
+}
+
 export async function simulateInboundCall(payload: {
   to_number: string;
   from_number: string;

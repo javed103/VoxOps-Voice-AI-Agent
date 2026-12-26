@@ -105,7 +105,11 @@ export default function VoiceStage({
         const audio = new Audio(`data:${turn.audio_mime_type};base64,${turn.audio_base64}`);
         audioElRef.current = audio;
         setSpeaking(true);
-        setStageLabel("Speaking (Orpheus TTS)...");
+        setStageLabel(
+          turn.tts_engine === "edge_tts"
+            ? "Speaking (Edge Neural TTS)..."
+            : "Speaking (Orpheus TTS)...",
+        );
         audio.onended = () => {
           setSpeaking(false);
           setStageLabel("Ready");

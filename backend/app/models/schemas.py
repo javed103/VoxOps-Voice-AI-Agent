@@ -91,7 +91,7 @@ class VoiceTurnResponse(BaseModel):
     model: str
     is_mock: bool
     voice: str
-    tts_engine: Literal["orpheus", "browser_fallback", "none"]
+    tts_engine: Literal["edge_tts", "orpheus", "browser_fallback", "none"]
     tts_fallback_reason: str | None = None
     audio_base64: str | None = None
     audio_mime_type: str | None = None

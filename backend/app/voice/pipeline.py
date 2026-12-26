@@ -15,7 +15,7 @@ from app.models.schemas import (
     ToolExecutionRecord,
     VoiceTurnResponse,
 )
-from app.voice.providers import resolve_voice_provider
+from app.voice.providers import resolve_voice_provider, synthesize_edge_tts
 from app.voice.telephony import dispatch_post_turn_events
 from app.voice.tools import execute_tool, get_tools_schema
 
@@ -218,14 +218,18 @@ async def run_voice_turn(
         final_reply = "Done. Your request has been processed."
 
     tts_ms = 0
-    tts_engine: Literal["orpheus", "browser_fallback", "none"] = "none"
+    tts_engine: Literal["edge_tts", "orpheus", "browser_fallback", "none"] = "none"
     tts_fallback_reason: str | None = None
     audio_base64: str | None = None
     audio_mime_type: str | None = None
 
     if tts_mode == "auto":
         await _emit(emitter, {"type": "stage_update", "stage": "synthesizing", "label": f"Synthesizing speech ({voice})..."})
-        tts_res = await provider.synthesize(text=final_reply, voice=voice)
+        tts_res = None
+        if not provider.is_mock:
+            tts_res = await synthesize_edge_tts(final_reply, voice_hint=voice)
+        if tts_res is None:
+            tts_res = await provider.synthesize(text=final_reply, voice=voice)
         tts_ms = tts_res.latency_ms
         tts_engine = tts_res.engine  # type: ignore[assignment]
         tts_fallback_reason = tts_res.fallback_reason

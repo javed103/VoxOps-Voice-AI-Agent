@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AudioWaveform, Building2, Plus, RefreshCw, ShieldAlert } from "lucide-react";
+import { AudioWaveform, Building2, PhoneCall, Plus, RefreshCw, ShieldAlert } from "lucide-react";
 import { fetchHealth, fetchOpsState, fetchTenants } from "./api";
 import LatencyWaterfall from "./components/LatencyWaterfall";
+import MobileCallPage from "./components/MobileCallPage";
 import OnboardTenantModal from "./components/OnboardTenantModal";
 import OpsAndEvalsPanel from "./components/OpsAndEvalsPanel";
 import VoiceStage from "./components/VoiceStage";
@@ -14,6 +15,15 @@ import type {
 } from "./types";
 
 export default function App() {
+  const pathname = typeof window !== "undefined" ? window.location.pathname : "/";
+  if (pathname.startsWith("/call/")) {
+    const slug = decodeURIComponent(pathname.slice("/call/".length).split("/")[0] || "praxis-dr-weber");
+    return <MobileCallPage initialTenantId={slug} />;
+  }
+  return <OperatorConsole />;
+}
+
+function OperatorConsole() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [tenants, setTenants] = useState<TenantInfo[]>([]);
   const [activeTenantId, setActiveTenantId] = useState<string>("praxis-dr-weber");
@@ -125,6 +135,15 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-2">
+          <a
+            href={`/call/${encodeURIComponent(activeTenantId)}`}
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25"
+          >
+            <PhoneCall className="h-3.5 w-3.5" />
+            Free Web Call
+          </a>
           <button
             type="button"
             onClick={() => setShowOnboard(true)}

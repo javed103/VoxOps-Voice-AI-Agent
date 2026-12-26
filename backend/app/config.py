@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "VoxOps"
-    app_version: str = "0.4.0"
+    app_version: str = "0.5.0"
     app_env: str = "development"
 
     voice_provider: str = "groq"

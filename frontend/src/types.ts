@@ -46,7 +46,7 @@ export interface VoiceTurn {
   model: string;
   is_mock: boolean;
   voice: string;
-  tts_engine: "orpheus" | "browser_fallback" | "none";
+  tts_engine: "edge_tts" | "orpheus" | "browser_fallback" | "none";
   tts_fallback_reason: string | null;
   audio_base64: string | null;
   audio_mime_type: string | null;
