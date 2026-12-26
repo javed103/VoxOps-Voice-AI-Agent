@@ -13,7 +13,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app.config import Settings, get_settings
+from app.config import DEFAULT_DB_PATH, Settings, get_settings
 from app.db.database import Database
 from app.dependencies import get_db, get_ws_db
 from app.main import app
@@ -493,3 +493,18 @@ def test_twilio_outbound_try_it_out_call_routing(client: TestClient) -> None:
     assert gather.status_code == 200
     assert "application/xml" in gather.headers.get("content-type", "")
     assert "<Gather" in gather.text
+
+
+def test_twilio_twiml_german_compatible_and_get_webhook(client: TestClient) -> None:
+    root = client.get("/")
+    assert root.status_code == 200
+    assert root.json()["status"] == "ok"
+
+    incoming = client.get("/api/telephony/twilio/incoming?tenant_id=praxis-dr-weber")
+    assert incoming.status_code == 200
+    assert "application/xml" in incoming.headers.get("content-type", "")
+    assert "<Gather" in incoming.text
+    assert 'speechModel="phone_call"' not in incoming.text
+
+    cfg = Settings(_env_file=None, database_path="")
+    assert cfg.database_path == DEFAULT_DB_PATH

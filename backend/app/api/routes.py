@@ -12,6 +12,7 @@ from fastapi import (
     Form,
     HTTPException,
     Query,
+    Request,
     Response,
     UploadFile,
     WebSocket,
@@ -47,6 +48,17 @@ from app.voice.telephony import (
 )
 
 router = APIRouter()
+
+
+@router.get("/")
+async def root_status() -> dict[str, str]:
+    """Friendly root response confirming VoxOps API is reachable behind a tunnel."""
+    return {
+        "status": "ok",
+        "app": "VoxOps",
+        "health": "/api/health",
+        "twilio_incoming": "/api/telephony/twilio/incoming",
+    }
 
 
 @router.get("/api/health", response_model=HealthResponse)
@@ -179,26 +191,48 @@ def _resolve_twilio_tenant(
     return None
 
 
-@router.post("/api/telephony/twilio/incoming")
+async def _read_twilio_params(request: Request) -> dict[str, str]:
+    """Read Twilio webhook parameters from POST form body and/or GET query params."""
+    params: dict[str, str] = {k: str(v) for k, v in request.query_params.items()}
+    if request.method == "POST":
+        try:
+            form = await request.form()
+            for k, v in form.items():
+                params[k] = str(v)
+        except Exception:
+            pass
+    return params
+
+
+@router.api_route("/api/telephony/twilio/incoming", methods=["GET", "POST"])
 async def twilio_incoming_webhook(
-    To: str = Form(default=""),
-    From: str = Form(default="unknown"),
-    ForwardedFrom: str = Form(default=""),
-    Direction: str = Form(default="inbound"),
-    CallSid: str = Form(default="CA-SIM"),
-    tenant_id: str | None = Query(default=None),
+    request: Request,
     db: Database = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> Response:
     """Twilio-compatible inbound (and outbound Try-It-Out) Voice webhook routing to tenant_id."""
+    params = await _read_twilio_params(request)
+    to_number = params.get("To", "")
+    from_number = params.get("From", "unknown")
+    forwarded_from = params.get("ForwardedFrom", "")
+    direction = params.get("Direction", "inbound")
+    call_sid = params.get("CallSid", "CA-SIM")
+    tenant_id = params.get("tenant_id") or None
+
+    print(
+        f"[Twilio INCOMING] {request.method} CallSid={call_sid} Direction={direction} "
+        f"From={from_number} To={to_number} tenant_id={tenant_id}",
+        flush=True,
+    )
+
     tenant = _resolve_twilio_tenant(
         db,
         settings,
         tenant_id_param=tenant_id,
-        to_number=To,
-        forwarded_from=ForwardedFrom,
-        from_number=From,
-        direction=Direction,
+        to_number=to_number,
+        forwarded_from=forwarded_from,
+        from_number=from_number,
+        direction=direction,
     )
     if tenant is None:
         fallback_xml = (
@@ -211,43 +245,51 @@ async def twilio_incoming_webhook(
     db.record_notification(
         tenant_id=tenant["id"],
         channel="pstn_inbound",
-        recipient=To or tenant["phone_number"],
+        recipient=to_number or tenant["phone_number"],
         status="answered",
-        summary=f"Inbound call from {From} ({CallSid}) routed to {tenant['name']}",
+        summary=f"Inbound call from {from_number} ({call_sid}) routed to {tenant['name']}",
         payload={
-            "from": From,
-            "to": To,
-            "forwarded_from": ForwardedFrom,
-            "direction": Direction,
-            "call_sid": CallSid,
+            "from": from_number,
+            "to": to_number,
+            "forwarded_from": forwarded_from,
+            "direction": direction,
+            "call_sid": call_sid,
         },
     )
     twiml = build_twiml_greeting(tenant, integration)
     return Response(content=twiml, media_type="application/xml")
 
 
-@router.post("/api/telephony/twilio/gather")
+@router.api_route("/api/telephony/twilio/gather", methods=["GET", "POST"])
 async def twilio_gather_webhook(
-    SpeechResult: str = Form(default=""),
-    Confidence: str = Form(default=""),
-    CallSid: str = Form(default="CA-LIVE"),
-    From: str = Form(default=""),
-    To: str = Form(default=""),
-    ForwardedFrom: str = Form(default=""),
-    Direction: str = Form(default="inbound"),
-    tenant_id: str | None = Query(default=None),
+    request: Request,
     db: Database = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> Response:
     """Multi-turn Twilio <Gather input='speech'> callback executing VoxOps voice turns."""
+    params = await _read_twilio_params(request)
+    speech_result = params.get("SpeechResult", "")
+    call_sid = params.get("CallSid", "CA-LIVE")
+    from_number = params.get("From", "")
+    to_number = params.get("To", "")
+    forwarded_from = params.get("ForwardedFrom", "")
+    direction = params.get("Direction", "inbound")
+    tenant_id = params.get("tenant_id") or None
+
+    print(
+        f"[Twilio GATHER] {request.method} CallSid={call_sid} Direction={direction} "
+        f"tenant_id={tenant_id} Speech={speech_result!r}",
+        flush=True,
+    )
+
     tenant = _resolve_twilio_tenant(
         db,
         settings,
         tenant_id_param=tenant_id,
-        to_number=To,
-        forwarded_from=ForwardedFrom,
-        from_number=From,
-        direction=Direction,
+        to_number=to_number,
+        forwarded_from=forwarded_from,
+        from_number=from_number,
+        direction=direction,
     )
     if tenant is None:
         fallback_xml = (
@@ -256,9 +298,9 @@ async def twilio_gather_webhook(
         )
         return Response(content=fallback_xml, media_type="application/xml", status_code=404)
 
-    caller_phone = To if Direction.startswith("outbound") else From
+    caller_phone = to_number if direction.startswith("outbound") else from_number
     integration = db.get_tenant_integration(tenant["id"])
-    spoken_input = SpeechResult.strip()
+    spoken_input = speech_result.strip()
     is_en = tenant.get("language") == "en"
 
     if not spoken_input:
@@ -280,8 +322,8 @@ async def twilio_gather_webhook(
             channel="pstn_transfer",
             recipient=transfer_number,
             status="transferring",
-            summary=f"Transferring caller {caller_phone or 'unknown'} ({CallSid}) to {transfer_number}",
-            payload={"from": caller_phone, "direction": Direction, "call_sid": CallSid, "utterance": spoken_input},
+            summary=f"Transferring caller {caller_phone or 'unknown'} ({call_sid}) to {transfer_number}",
+            payload={"from": caller_phone, "direction": direction, "call_sid": call_sid, "utterance": spoken_input},
         )
         transfer_msg = (
             "Of course, I am connecting you to a team member now."
@@ -298,7 +340,7 @@ async def twilio_gather_webhook(
             media_type="application/xml",
         )
 
-    session_id = f"twilio-{CallSid}"
+    session_id = f"twilio-{call_sid}"
     raw_history = db.get_session_history(session_id, tenant_id=tenant["id"], limit=8)
     history = [ConversationTurn(role=item["role"], content=item["content"]) for item in raw_history]  # type: ignore[arg-type]
 
@@ -315,7 +357,8 @@ async def twilio_gather_webhook(
             caller_phone=caller_phone,
         )
         reply_text = turn.reply
-    except Exception:
+    except Exception as exc:
+        print(f"[Twilio GATHER ERROR] {exc}", flush=True)
         reply_text = (
             "Sorry, I had a brief technical issue. Could you please repeat that?"
             if is_en

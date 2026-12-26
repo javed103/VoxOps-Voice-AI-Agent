@@ -117,7 +117,7 @@ def build_twiml_greeting(
     return (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         "<Response>\n"
-        f'  <Gather input="speech" language="{lang}" speechTimeout="auto" speechModel="phone_call" action="{escape(target_action)}" method="POST">\n'
+        f'  <Gather input="speech" language="{lang}" speechTimeout="auto" action="{escape(target_action)}" method="POST">\n'
         f'    <Say voice="{voice}" language="{lang}">{escape(spoken)}</Say>\n'
         "  </Gather>\n"
         f'  <Say voice="{voice}" language="{lang}">{escape(no_input_msg)}</Say>\n'
@@ -169,7 +169,7 @@ def build_twiml_gather_reply(
     return (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         "<Response>\n"
-        f'  <Gather input="speech" language="{lang}" speechTimeout="auto" speechModel="phone_call" action="{escape(target_action)}" method="POST">\n'
+        f'  <Gather input="speech" language="{lang}" speechTimeout="auto" action="{escape(target_action)}" method="POST">\n'
         f'    <Say voice="{voice}" language="{lang}">{escape(spoken)}</Say>\n'
         "  </Gather>\n"
         f'  <Say voice="{voice}" language="{lang}">{escape(no_input_msg)}</Say>\n'

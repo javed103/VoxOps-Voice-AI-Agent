@@ -3,6 +3,7 @@
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -43,6 +44,12 @@ class Settings(BaseSettings):
     database_path: str = DEFAULT_DB_PATH
     auto_seed: bool = True
     cors_origins: str = "http://localhost:5173,http://localhost:5174"
+
+    @field_validator("database_path", mode="before")
+    @classmethod
+    def _default_empty_db_path(cls, value: object) -> str:
+        text = str(value or "").strip()
+        return text if text else DEFAULT_DB_PATH
 
     @property
     def cors_origin_list(self) -> list[str]:
