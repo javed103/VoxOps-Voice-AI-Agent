@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AudioWaveform, Building2, Plus, RefreshCw, ShieldAlert } from "lucide-react";
 import { fetchHealth, fetchOpsState, fetchTenants } from "./api";
 import LatencyWaterfall from "./components/LatencyWaterfall";
@@ -23,10 +23,17 @@ export default function App() {
   const [liveTools, setLiveTools] = useState<ToolExecutionRecord[]>([]);
   const [showOnboard, setShowOnboard] = useState(false);
 
-  const loadMeta = useCallback(async (preferredTenantId?: string) => {
-    setHealthError(null);
+  const loadingMetaRef = useRef(false);
+
+  const loadMeta = useCallback(async (preferredTenantId?: string, clearError = true) => {
+    if (loadingMetaRef.current) return;
+    loadingMetaRef.current = true;
+    if (clearError) {
+      setHealthError(null);
+    }
     try {
       const [h, tList] = await Promise.all([fetchHealth(), fetchTenants()]);
+      setHealthError(null);
       setHealth(h);
       setTenants(tList);
       const chosen =
@@ -42,6 +49,8 @@ export default function App() {
       setOpsState(ops);
     } catch (err) {
       setHealthError(err instanceof Error ? err.message : "Backend unreachable");
+    } finally {
+      loadingMetaRef.current = false;
     }
   }, [activeTenantId]);
 
@@ -59,6 +68,14 @@ export default function App() {
     void loadMeta();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (health && tenants.length > 0) return;
+    const timer = window.setInterval(() => {
+      void loadMeta(undefined, false);
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [health, tenants.length, loadMeta]);
 
   const handleSelectTenant = (tenantId: string) => {
     setActiveTenantId(tenantId);
@@ -137,7 +154,12 @@ export default function App() {
               <span className="h-2 w-2 rounded-full bg-emerald-400" />
               GROQ Voice Live
             </span>
-          ) : null}
+          ) : (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-700 bg-slate-800/70 px-3 py-1 text-xs text-slate-300">
+              <span className="h-2 w-2 animate-pulse rounded-full bg-amber-400" />
+              Connecting...
+            </span>
+          )}
         </div>
       </header>
 
@@ -147,29 +169,37 @@ export default function App() {
           <Building2 className="h-3.5 w-3.5 text-indigo-400" />
           <span>Customer Line:</span>
         </div>
-        {tenants.map((t) => {
-          const isActive = t.id === activeTenantId;
-          return (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => handleSelectTenant(t.id)}
-              className={`flex shrink-0 items-center gap-2 rounded-lg border px-2.5 py-1 text-xs transition ${
-                isActive
-                  ? "border-indigo-500/50 bg-indigo-600/20 font-medium text-white"
-                  : "border-slate-800 bg-slate-950/60 text-slate-400 hover:text-slate-200"
-              }`}
-            >
-              <span>{t.name.split("—")[0].trim()}</span>
-              <span className="font-mono text-[10px] text-emerald-300/90">{t.phone_number}</span>
-              {t.active_appointments > 0 && (
-                <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
-                  {t.active_appointments} apt
-                </span>
-              )}
-            </button>
-          );
-        })}
+        {tenants.length === 0 ? (
+          <span className="text-xs text-slate-400">
+            {healthError
+              ? "Backend paused/offline — waiting to reconnect…"
+              : "Connecting to backend on port 8001…"}
+          </span>
+        ) : (
+          tenants.map((t) => {
+            const isActive = t.id === activeTenantId;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => handleSelectTenant(t.id)}
+                className={`flex shrink-0 items-center gap-2 rounded-lg border px-2.5 py-1 text-xs transition ${
+                  isActive
+                    ? "border-indigo-500/50 bg-indigo-600/20 font-medium text-white"
+                    : "border-slate-800 bg-slate-950/60 text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <span>{t.name.split("—")[0].trim()}</span>
+                <span className="font-mono text-[10px] text-emerald-300/90">{t.phone_number}</span>
+                {t.active_appointments > 0 && (
+                  <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
+                    {t.active_appointments} apt
+                  </span>
+                )}
+              </button>
+            );
+          })
+        )}
       </div>
 
       {/* Main Split Console */}

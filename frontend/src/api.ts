@@ -22,14 +22,29 @@ async function parseError(response: Response): Promise<string> {
   return `Request failed with HTTP ${response.status}`;
 }
 
+async function fetchWithTimeout(input: string, timeoutMs = 6000): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(input, { signal: controller.signal });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new Error("Backend request timed out (server may be paused)");
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 export async function fetchHealth(): Promise<HealthResponse> {
-  const resp = await fetch("/api/health");
+  const resp = await fetchWithTimeout("/api/health");
   if (!resp.ok) throw new Error(await parseError(resp));
   return (await resp.json()) as HealthResponse;
 }
 
 export async function fetchTenants(): Promise<TenantInfo[]> {
-  const resp = await fetch("/api/tenants");
+  const resp = await fetchWithTimeout("/api/tenants");
   if (!resp.ok) throw new Error(await parseError(resp));
   return (await resp.json()) as TenantInfo[];
 }
