@@ -508,3 +508,41 @@ def test_twilio_twiml_german_compatible_and_get_webhook(client: TestClient) -> N
 
     cfg = Settings(_env_file=None, database_path="")
     assert cfg.database_path == DEFAULT_DB_PATH
+
+
+def test_twilio_absolute_https_gather_action_behind_tunnel(client: TestClient) -> None:
+    tunnel_headers = {
+        "Host": "portions-cindy-sku-paper.trycloudflare.com",
+        "X-Forwarded-Proto": "https",
+    }
+    expected_action = (
+        'action="https://portions-cindy-sku-paper.trycloudflare.com'
+        '/api/telephony/twilio/gather?tenant_id=praxis-dr-weber"'
+    )
+
+    incoming = client.post(
+        "/api/telephony/twilio/incoming?tenant_id=praxis-dr-weber",
+        data={
+            "To": "+4917677880390",
+            "From": "+4915888623971",
+            "Direction": "outbound-api",
+            "CallSid": "CA-TUNNEL-1",
+        },
+        headers=tunnel_headers,
+    )
+    assert incoming.status_code == 200
+    assert expected_action in incoming.text
+
+    gather = client.post(
+        "/api/telephony/twilio/gather?tenant_id=praxis-dr-weber",
+        data={
+            "To": "+4917677880390",
+            "From": "+4915888623971",
+            "Direction": "outbound-api",
+            "CallSid": "CA-TUNNEL-1",
+            "SpeechResult": "Do you speak English?",
+        },
+        headers=tunnel_headers,
+    )
+    assert gather.status_code == 200
+    assert expected_action in gather.text

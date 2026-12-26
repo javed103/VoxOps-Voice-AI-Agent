@@ -191,6 +191,19 @@ def _resolve_twilio_tenant(
     return None
 
 
+def _twilio_gather_action_url(request: Request) -> str:
+    """Return an absolute HTTPS /api/telephony/twilio/gather URL when behind a public tunnel/proxy."""
+    host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").strip()
+    if not host or host.startswith(("testserver", "localhost", "127.0.0.1")):
+        return "/api/telephony/twilio/gather"
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "https").split(",")[0].strip().lower()
+    if proto not in ("http", "https") or host.endswith(
+        (".trycloudflare.com", ".ngrok-free.app", ".ngrok.io", ".lhr.life")
+    ):
+        proto = "https"
+    return f"{proto}://{host}/api/telephony/twilio/gather"
+
+
 async def _read_twilio_params(request: Request) -> dict[str, str]:
     """Read Twilio webhook parameters from POST form body and/or GET query params."""
     params: dict[str, str] = {k: str(v) for k, v in request.query_params.items()}
@@ -218,10 +231,11 @@ async def twilio_incoming_webhook(
     direction = params.get("Direction", "inbound")
     call_sid = params.get("CallSid", "CA-SIM")
     tenant_id = params.get("tenant_id") or None
+    gather_url = _twilio_gather_action_url(request)
 
     print(
         f"[Twilio INCOMING] {request.method} CallSid={call_sid} Direction={direction} "
-        f"From={from_number} To={to_number} tenant_id={tenant_id}",
+        f"From={from_number} To={to_number} tenant_id={tenant_id} action={gather_url}",
         flush=True,
     )
 
@@ -256,7 +270,7 @@ async def twilio_incoming_webhook(
             "call_sid": call_sid,
         },
     )
-    twiml = build_twiml_greeting(tenant, integration)
+    twiml = build_twiml_greeting(tenant, integration, action_url=gather_url)
     return Response(content=twiml, media_type="application/xml")
 
 
@@ -275,6 +289,7 @@ async def twilio_gather_webhook(
     forwarded_from = params.get("ForwardedFrom", "")
     direction = params.get("Direction", "inbound")
     tenant_id = params.get("tenant_id") or None
+    gather_url = _twilio_gather_action_url(request)
 
     print(
         f"[Twilio GATHER] {request.method} CallSid={call_sid} Direction={direction} "
@@ -310,7 +325,7 @@ async def twilio_gather_webhook(
             else "Ich habe Sie leider nicht gehört. Wie kann ich Ihnen helfen?"
         )
         return Response(
-            content=build_twiml_gather_reply(tenant, integration, retry_msg),
+            content=build_twiml_gather_reply(tenant, integration, retry_msg, action_url=gather_url),
             media_type="application/xml",
         )
 
@@ -335,6 +350,7 @@ async def twilio_gather_webhook(
                 tenant,
                 integration,
                 transfer_msg,
+                action_url=gather_url,
                 transfer_number=transfer_number,
             ),
             media_type="application/xml",
@@ -369,6 +385,7 @@ async def twilio_gather_webhook(
         tenant,
         integration,
         reply_text,
+        action_url=gather_url,
         end_call=(intent == "hangup"),
     )
     return Response(content=twiml, media_type="application/xml")
